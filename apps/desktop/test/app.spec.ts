@@ -273,6 +273,36 @@ test("forgets a stale persisted Memberful cookie after restarting and opening th
   expect(memberful.cookiesSeen.at(-1) ?? "").not.toContain("memberful_user=");
 });
 
+test("stays on Ember when session cleanup fails, then retries before opening Memberful", async ({ app }) => {
+  const [fernwood, memberful] = [await fakeEmber("Fernwood"), await fakeMemberful()];
+  fernwood.memberful = memberful.at("localhost");
+  const page = await app.add(await app.electron.firstWindow(), fernwood.origin);
+  await app.electron.evaluate(({ BrowserWindow, dialog }) => {
+    const site = BrowserWindow.getAllWindows()[0]!.webContents.session;
+    const original = site.clearData.bind(site);
+    let attempts = 0;
+    site.clearData = async (options) => {
+      if (++attempts <= 2) throw new Error("failed to clear provider storage");
+      return original(options);
+    };
+    const messages: string[] = [];
+    Object.assign(globalThis, { messages });
+    dialog.showMessageBox = (async (_window: Electron.BrowserWindow, options: Electron.MessageBoxOptions) => {
+      messages.push(options.message);
+      return { response: messages.length === 1 ? 1 : 0, checkboxChecked: false };
+    }) as typeof dialog.showMessageBox;
+  });
+  const messages = () => app.electron.evaluate(() => (globalThis as typeof globalThis & { messages: string[] }).messages);
+  const start = page.getByRole("link", { name: "Sign in with Memberful" });
+  await start.click({ force: true, noWaitAfter: true });
+  await expect.poll(messages).toEqual(["Try Memberful again"]);
+  expect(page.url()).toBe(`${fernwood.origin}/`);
+  expect(memberful.cookiesSeen).toEqual([]);
+  await start.click({ force: true, noWaitAfter: true });
+  await expect(page.getByRole("heading")).toHaveText("Sign in to Fernwood's Memberful");
+  expect(await messages()).toEqual(["Try Memberful again", "Try Memberful again"]);
+});
+
 test("forgets a stale Memberful cookie before connecting an account straight to Memberful", async ({ app }) => {
   const [fernwood, memberful] = [await fakeEmber("Fernwood"), await fakeMemberful()];
   const memberfulOrigin = memberful.at("localhost");

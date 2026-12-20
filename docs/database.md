@@ -813,9 +813,9 @@ Objects, D1 or speed call for something else.
   `pending_identities`, and suspends someone outside the groups it lets in as a lapsed membership
   does, with no table of its own. The provider the Single sign-on card sets up is the account's
   `sso` setting, its client secret sealed under SESSION_SECRET, beside `sso_join` and `sso_sign_in`.
-  `users.email_verified_at` keeps when someone joined with a link emailed to their address, which
-  saving their profile with another forgets, and is what linking by an address the provider verified
-  goes by, never linking an administrator.
+  `users.email_verified_at` records proof of the current address from an emailed invitation, a link
+  to join or a completed password reset by email. Changing the address clears that proof. Linking by
+  email requires verification on both sides and never links an administrator.
   Workspace migration 0079 adds what Memberful lacks. `identities.refresh_token` keeps the refresh
   token each sign-in gave, sealed, and `refresh_due_at`, which an index serves, keeps when the
   Workspace's alarm next asks the provider with it, without a queue. Settling one checks that the
@@ -865,9 +865,11 @@ Objects, D1 or speed call for something else.
   never blocks another: asking counts it in one batch with deleting the counts whose hour is over,
   through the index on `counted_since`, so the table holds only the last hour's addresses. An ask
   past the limit, or an email the provider refuses, is taken off the count it was added to, so that
-  it counts the emails sent or being sent, and spending an emailed code forgives a slot in its
-  bucket. The codes that reset a forgotten password count under `password_reset`, queued per address
-  like the Workspace's other emails, and each is a row in `password_resets` (workspace migration
+  it counts the emails sent or being sent. Pending sends are limited separately by kind and sent
+  in order per address. Workspace migration 0102 adds `counted_since` to each code table. Spending
+  a code frees one place in its original hour in the same transaction that deletes it. Older codes
+  with no recorded hour still work without changing the count. The codes that reset a forgotten
+  password count under `password_reset`. Each is a row in `password_resets` (workspace migration
   0043), one a person, by the HMAC of the code, with the canonical address it was sent to, the
   password digest the person had then, and an expiry stamped once the email provider accepts the
   message, so that changing either ends it: trying it is one batch of `UPDATE … RETURNING`

@@ -477,12 +477,11 @@ describe("Reset a forgotten password with an emailed code", () => {
       await withWorkspaceEnv({ EMAIL: binding }, async () => {
         for (let n = 1; n <= EMAILS_PER_ADDRESS + 2; n++) expect((await ask(n % 2 ? "ada@example.com" : "ADA@example.com")).status).toBe(202);
         await vi.waitFor(() => expect(sent).toHaveLength(1));
-        expect(
-          await runInDurableObject(
-            workspaceStub(),
-            (instance: Workspace) => (instance as unknown as { emailsOnTheirWay: Map<string, { asked: number }> }).emailsOnTheirWay.get("ada@example.com")?.asked,
-          ),
-        ).toBe(EMAILS_PER_ADDRESS);
+        const pending = await runInDurableObject(workspaceStub(), (instance: Workspace) => {
+          const { emailsOnTheirWay } = instance as unknown as { emailsOnTheirWay: Map<string, { asked: Map<string, number> }> };
+          return emailsOnTheirWay.get("ada@example.com")?.asked.get("password_reset");
+        });
+        expect(pending).toBe(EMAILS_PER_ADDRESS);
 
         // Grace's reset code is emailed right away without waiting for Ada's slow send.
         expect((await ask(grace.emailAddress)).status).toBe(202);
@@ -610,6 +609,14 @@ describe("Reset a forgotten password with an emailed code", () => {
       expect((await reset(grace.emailAddress, code, "reset via code")).status).toBe(201);
       expect(await workspaceSql("SELECT email_verified_at FROM users WHERE id = ?", member.user.id)).toEqual([{ email_verified_at: expect.any(String) }]);
       expect(await workspaceSql("SELECT kind, count FROM email_request_buckets WHERE email_address = ?", grace.emailAddress)).toEqual([{ kind: "password_reset", count: 1 }]);
+    });
+
+    it("never refunds a later hour for an earlier reset code", async () => {
+      await setUp();
+      const code = await codeFor(ada.emailAddress);
+      await workspaceSql("UPDATE email_request_buckets SET counted_since = ?", new Date(Date.now() + 60_000).toISOString());
+      expect((await reset(ada.emailAddress, code)).status).toBe(201);
+      expect(await workspaceSql("SELECT count FROM email_request_buckets")).toEqual([{ count: 1 }]);
     });
 
     it("keeps the code working when the new password can't be saved", async () => {

@@ -461,6 +461,40 @@ describe("Sign in with a code Ember emails a Memberful member", () => {
       ]);
     });
 
+    it("queues a password reset behind a full line of pending Memberful codes at the same address", async () => {
+      const administrator = await setUp({ memberful: false });
+      await joinWithLink();
+      await change(administrator, { settings: { memberfulJoin: true, memberfulSignIn: true } });
+      fakeMemberful();
+      let release!: () => void;
+      const held = new Promise<void>((resolve) => (release = resolve));
+      const sent: string[] = [];
+      const binding = {
+        send: async (message: EmailMessageBuilder) => {
+          sent.push(message.subject);
+          await held;
+          return { messageId: "<sent@example.org>" };
+        },
+      } as unknown as SendEmail;
+      await withWorkspaceEnv({ EMAIL: binding }, async () => {
+        try {
+          for (let n = 0; n < EMAILS_PER_ADDRESS; n++) expect((await ask("Katherine@Example.com")).status).toBe(202);
+          await vi.waitFor(() => expect(sent).toHaveLength(1));
+          const reset = await apiWith(KEYS, "/api/password_resets", {
+            method: "POST",
+            headers: { "CF-Connecting-IP": nextAddress() },
+            body: JSON.stringify({ emailAddress: katherine.email }),
+          });
+          expect(reset.status).toBe(202);
+          expect(sent).toHaveLength(1);
+        } finally {
+          release();
+          await emailed();
+        }
+      });
+      expect(sent).toEqual([...Array<string>(EMAILS_PER_ADDRESS).fill("Your Ember sign-in code"), "Reset your password at Ember"]);
+    });
+
     it("counts no email the provider refuses, which changes no code", async () => {
       await setUp();
       fakeMemberful();
@@ -724,6 +758,30 @@ describe("Sign in with a code Ember emails a Memberful member", () => {
       expect(await response.json()).toEqual({ error: MEMBERFUL_SIGN_IN_PROBLEMS.membership });
       expect(await count("identities")).toBe(0);
       expect(await passwordSignsIn()).toBe(true);
+    });
+
+    it("leaves the code usable when its quota update fails, and spends it only once on retry", async () => {
+      await setUp();
+      fakeMemberful();
+      await codeFor(katherine.email!);
+      const code = await codeFor(katherine.email!);
+      await workspaceSql("CREATE TRIGGER refuse_refund BEFORE UPDATE OF count ON email_request_buckets WHEN NEW.count < OLD.count BEGIN SELECT RAISE(ABORT, 'refused'); END");
+      expect((await signInWith(katherine.email, code)).status).toBe(500);
+      expect(await count("memberful_codes")).toBe(1);
+      expect(await workspaceSql("SELECT count FROM email_request_buckets")).toEqual([{ count: 2 }]);
+      await workspaceSql("DROP TRIGGER refuse_refund");
+      const attempts = await Promise.all([signInWith(katherine.email, code), signInWith(katherine.email, code)]);
+      expect(attempts.map(({ status }) => status).sort()).toEqual([201, 422]);
+      expect(await workspaceSql("SELECT count FROM email_request_buckets")).toEqual([{ count: 1 }]);
+    });
+
+    it("accepts a code sent before its hour was recorded without freeing a place", async () => {
+      await setUp();
+      fakeMemberful();
+      const code = await codeFor(katherine.email!);
+      await workspaceSql("UPDATE memberful_codes SET counted_since = NULL");
+      expect((await signInWith(katherine.email, code)).status).toBe(201);
+      expect(await workspaceSql("SELECT count FROM email_request_buckets")).toEqual([{ count: 1 }]);
     });
 
     it("keeps the code working while Memberful can't say who has the address", async () => {
@@ -1073,6 +1131,31 @@ describe("Connect Memberful from your profile with a code Ember emails", () => {
     site.members = [katherine];
     const freshCode = await connectionCodeFor(member);
     expect((await connectWith(member, "katherine@example.com", freshCode)).status).toBe(200);
+  });
+
+  it("keeps a new hour's sends counted when someone spends a still-valid code from the previous hour", async () => {
+    const { administrator, member } = await fromBefore();
+    fakeMemberful();
+    const code = await connectionCodeFor(member);
+    const oldHour = new Date(Date.now() - 61 * 60_000).toISOString();
+    await workspaceSql("UPDATE email_request_buckets SET counted_since = ?", oldHour);
+    await workspaceSql("UPDATE memberful_connection_codes SET counted_since = ?", oldHour);
+    // Connection codes are per person, so a second person's send starts a new hour without replacing the first code.
+    expect(await askedToConnect(administrator, katherine.email!, ada.password)).toHaveLength(1);
+    expect((await connectWith(member, katherine.email, code)).status).toBe(200);
+    expect(await workspaceSql("SELECT count FROM email_request_buckets")).toEqual([{ count: 1 }]);
+  });
+
+  it("rolls back the connection code refund if deleting the code fails", async () => {
+    const { member } = await fromBefore();
+    fakeMemberful();
+    const code = await connectionCodeFor(member);
+    await workspaceSql("CREATE TRIGGER refuse_spend BEFORE DELETE ON memberful_connection_codes BEGIN SELECT RAISE(ABORT, 'refused'); END");
+    expect((await connectWith(member, katherine.email, code)).status).toBe(500);
+    expect(await workspaceSql("SELECT count FROM email_request_buckets")).toEqual([{ count: 1 }]);
+    await workspaceSql("DROP TRIGGER refuse_spend");
+    expect((await connectWith(member, katherine.email, code)).status).toBe(200);
+    expect(await workspaceSql("SELECT count FROM email_request_buckets")).toEqual([{ count: 0 }]);
   });
 
   it("connects nothing with a code emailed for another Memberful site than the one Ember has the keys to now", async () => {

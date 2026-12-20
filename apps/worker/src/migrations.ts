@@ -99,7 +99,7 @@ import roomEventThreads from "../migrations/0098_room_event_threads.sql";
 import replyTimes from "../migrations/0099_reply_times.sql";
 import avatarInvertDark from "../migrations/0100_avatar_invert_dark.sql";
 import emailRequestBuckets from "../migrations/0101_email_request_buckets.sql";
-import verifiedInvitedEmails from "../migrations/0102_verified_invited_emails.sql";
+import emailCodeWindows from "../migrations/0102_email_code_windows.sql";
 import searchIndex from "../search-migrations/0001_search_index.sql";
 import searchResults from "../search-migrations/0002_search_results.sql";
 import searchFilters from "../search-migrations/0003_search_filters.sql";
@@ -229,7 +229,7 @@ export const MIGRATIONS: Migration[] = [
   { name: "0099_reply_times.sql", scope: "room", sql: replyTimes },
   { name: "0100_avatar_invert_dark.sql", scope: "workspace", sql: avatarInvertDark },
   { name: "0101_email_request_buckets.sql", scope: "workspace", sql: emailRequestBuckets },
-  { name: "0102_verified_invited_emails.sql", scope: "workspace", sql: verifiedInvitedEmails },
+  { name: "0102_email_code_windows.sql", scope: "workspace", sql: emailCodeWindows },
 ];
 
 /**

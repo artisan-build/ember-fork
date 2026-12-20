@@ -61,7 +61,7 @@ export class SiteWindows {
   /** The sites' own windows that the app's last quit is to close but hasn't yet. */
   #closingForQuit = new Set<BrowserWindow>();
   /** In-flight clears of other sites' sign-in cookies and storage, per site id. */
-  readonly #clearing = new Map<string, Promise<void>>();
+  readonly #clearing = new Map<string, Promise<boolean>>();
 
   constructor(sites: Sites) {
     this.#sites = sites;
@@ -248,12 +248,13 @@ export class SiteWindows {
       const site = address();
       const destination = destinationOf(event.url, site, passingThrough);
       if (destination === "window") {
-        if (this.#clearing.has(id) && isSignInStart(event.url, site)) {
+        if (isSignInStart(event.url, site)) {
           event.preventDefault();
           const asked = ++moves;
           const target = event.url;
-          void this.#cleared(id).then(() => {
-            if (!contents.isDestroyed() && moves === asked) void contents.loadURL(target);
+          const memberful = new URL(target).pathname === "/auth/memberful";
+          void this.#readyToSignIn(contents, id, () => !contents.isDestroyed() && moves === asked, memberful).then((ready) => {
+            if (ready) void contents.loadURL(target);
           });
         }
         return;
@@ -345,9 +346,7 @@ export class SiteWindows {
       const signsInThere = await signsInAt(this.#addressOf(id), origin, redirectOf);
       if (!leaving.stillWanted()) return;
       if (signsInThere) {
-        if (!this.#clearing.has(id)) this.#forgetSignInSessions(id);
-        await this.#cleared(id);
-        if (!leaving.stillWanted()) return;
+        if (!(await this.#readyToSignIn(contents, id, leaving.stillWanted))) return;
         leaving.passThrough(origin);
         void contents.loadURL(url);
         return;
@@ -361,16 +360,40 @@ export class SiteWindows {
     const address = this.#addressOf(id);
     if (!address) return;
     const previous = this.#clearing.get(id);
-    const run = () => forgetSignInSessions(id, this.#addressOf(id) || address).catch(() => undefined);
-    const pending: Promise<void> = (previous ? previous.then(run) : run()).finally(() => {
+    const run = async () => {
+      try {
+        return await forgetSignInSessions(id, this.#addressOf(id) || address);
+      } catch {
+        console.warn("Could not prepare the session for sign-in");
+        return false;
+      }
+    };
+    const pending = (previous ? previous.then(run) : run()).finally(() => {
       if (this.#clearing.get(id) === pending) this.#clearing.delete(id);
     });
     this.#clearing.set(id, pending);
   }
 
-  /** Settles once any forgetting of other sites' sign-in sessions for `id` has finished. */
-  async #cleared(id: string): Promise<void> {
-    while (this.#clearing.has(id)) await this.#clearing.get(id);
+  /** A failed clear mustn't send someone straight back to the last provider account. Stay on the current page on cancel. */
+  async #readyToSignIn(contents: WebContents, id: string, stillWanted: () => boolean, memberful = false): Promise<boolean> {
+    while (stillWanted() && this.#addressOf(id)) {
+      if (!this.#clearing.has(id)) this.#forgetSignInSessions(id);
+      let cleared = false;
+      while (this.#clearing.has(id)) cleared = await this.#clearing.get(id)!;
+      if (!stillWanted()) return false;
+      if (cleared) return true;
+      const window = BrowserWindow.fromWebContents(contents);
+      if (!window) return false;
+      const { response } = await dialog.showMessageBox(window, {
+        type: "warning",
+        message: memberful ? "Try Memberful again" : "Try signing in again",
+        detail: "Ember couldn't clear the previous sign-in. Try again or go back to choose another way to sign in.",
+        buttons: ["Try again", "Go back"],
+        cancelId: 1,
+      });
+      if (response !== 0) return false;
+    }
+    return false;
   }
 
   /**

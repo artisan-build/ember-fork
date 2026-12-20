@@ -46,11 +46,11 @@ import { forgetSsoOutcome, ssoOutcomeOnArrival } from "@/lib/sso";
 // can send email, the form links to resetting a forgotten password with a code Ember emails.
 
 /** What a Memberful or single sign-on sign-in that came back here says went wrong, as this page's address names it, if it does. */
-function problemOnArrival(): { text: string; taken: boolean } | null {
+function problemOnArrival(): { text: string; taken: "memberful" | "sso" | null } | null {
   const memberful = memberfulOutcomeOnArrival();
-  if (memberful !== null && memberful !== MEMBERFUL_CONNECTED) return { text: MEMBERFUL_SIGN_IN_PROBLEMS[memberful], taken: memberful === "taken" };
+  if (memberful !== null && memberful !== MEMBERFUL_CONNECTED) return { text: MEMBERFUL_SIGN_IN_PROBLEMS[memberful], taken: memberful === "taken" ? "memberful" : null };
   const sso = ssoOutcomeOnArrival();
-  if (sso !== null && sso !== SSO_CONNECTED) return { text: SSO_SIGN_IN_PROBLEMS[sso], taken: sso === "taken" };
+  if (sso !== null && sso !== SSO_CONNECTED) return { text: SSO_SIGN_IN_PROBLEMS[sso], taken: sso === "taken" ? "sso" : null };
   return null;
 }
 
@@ -87,14 +87,15 @@ const SSO_QUESTION = "Use single sign-on?";
 
 /** Where to connect your account elsewhere, once your password has checked out but you have yet to connect one, and what that elsewhere is called. */
 interface Connection {
+  memberful: boolean;
   url: string;
   name: string;
 }
 
 /** Where `answer` says to connect an account elsewhere: Memberful's, the provider's, called `ssoName`, or both. */
 const connectionsOf = (answer: ElsewhereConnection, ssoName: string): Connection[] => [
-  ...("memberfulConnection" in answer ? [{ url: answer.memberfulConnection, name: "Memberful" }] : []),
-  ...("ssoConnection" in answer ? [{ url: answer.ssoConnection, name: ssoName }] : []),
+  ...("memberfulConnection" in answer ? [{ memberful: true, url: answer.memberfulConnection, name: "Memberful" }] : []),
+  ...("ssoConnection" in answer ? [{ memberful: false, url: answer.ssoConnection, name: ssoName }] : []),
 ];
 
 /**
@@ -121,18 +122,20 @@ export function SignInPage({ workspace, onSignedIn }: { workspace: SignedOutWork
   const [arrival] = useState(problemOnArrival);
   const [asGuest, setAsGuest] = useState(false);
   /** The address Ember was asked to email a code to, which the card then asks for, or null to ask for an address. */
-  const [codeAsked, setCodeAsked] = useState(() => (codes ? memberfulCodeAskedOnArrival() : null));
+  const [codeAsked, setCodeAsked] = useState(() => (codes && !arrival?.taken ? memberfulCodeAskedOnArrival() : null));
   // The card asks for a code Ember was asked to email still, and someone whose email address elsewhere is someone's here, or whose link asked for it, for a password.
   const [way, setWay] = useState<Way>(() =>
-    codeAsked !== null ? "code" : !(membersOnly || ssoOnly) || arrival?.taken === true || passwordWayOnArrival() ? "password" : away,
+    codeAsked !== null ? "code" : !(membersOnly || ssoOnly) || arrival?.taken || passwordWayOnArrival() ? "password" : away,
   );
   const [emailAddress, setEmailAddress] = useState(() => codeAsked ?? new URLSearchParams(location.search).get("email_address") ?? "");
   const [busy, setBusy] = useState(false);
   const [shaking, setShaking] = useState(false);
   const [problem, setProblem] = useState<string | null>(() => (arrival && !arrival.taken ? arrival.text : joiningProblemOnArrival()));
-  /** Why the last sign-in was refused, or why an account elsewhere couldn't be matched without a password, said at the top of the form. */
-  const [refusal, setRefusal] = useState<string | null>(() => (arrival?.taken ? arrival.text : null));
+  const [refusal, setRefusal] = useState<string | null>(() => (arrival?.taken === "sso" ? arrival.text : null));
+  // A valid code or Memberful return can require a password without anything having gone wrong.
+  const [confirmation, setConfirmation] = useState<string | null>(() => (arrival?.taken === "memberful" ? arrival.text : null));
   const [connections, setConnections] = useState<Connection[] | null>(null);
+  const connectingMemberful = connections?.length === 1 && connections[0]?.memberful;
   const passwordInput = useRef<HTMLInputElement>(null);
 
   useTitle("Sign in");
@@ -140,6 +143,7 @@ export function SignInPage({ workspace, onSignedIn }: { workspace: SignedOutWork
     forgetMemberfulOutcome();
     forgetSsoOutcome();
     forgetJoiningProblem();
+    if (arrival?.taken && memberfulCodeAskedOnArrival() !== null) keepMemberfulCodeAsked(null);
     forgetQueryParams(...(arrival?.taken ? [SIGN_IN_WAY_PARAM, "email_address"] : [SIGN_IN_WAY_PARAM]));
   }, [arrival]);
 
@@ -160,6 +164,7 @@ export function SignInPage({ workspace, onSignedIn }: { workspace: SignedOutWork
   function switchTo(next: Way) {
     setProblem(null);
     setRefusal(null);
+    setConfirmation(null);
     setWay(next);
   }
 
@@ -187,10 +192,28 @@ export function SignInPage({ workspace, onSignedIn }: { workspace: SignedOutWork
   // The links to the other ways in. Memberful's goes to the card's own form while Ember emails codes, and
   // else to Memberful's page, which, as single sign-on's does, opens the page this tab was sent here from
   // once it's signed in.
-  const memberfulLink = codes ? (
+  const memberfulLink = confirmation && codes ? (
+    <AuthAlternative
+      question="Wrong account?"
+      action="Use a different email"
+      onClick={() => {
+        setEmailAddress("");
+        switchTo("code");
+      }}
+      disabled={busy}
+    />
+  ) : codes ? (
     <AuthAlternative question="Member?" action="Sign in with Memberful" onClick={() => switchTo("code")} disabled={busy} />
   ) : (
     <AuthAlternative question="Member?" action="Sign in with Memberful" href={memberfulSignInPath(returnPath())} />
+  );
+  const restrictedLink = away === "code" ? memberfulLink : (
+    <AuthAlternative
+      question={eitherOnly ? "No password?" : ssoOnly ? SSO_QUESTION : "Member?"}
+      action={eitherOnly ? `Sign in with ${ssoName} or Memberful` : `Sign in with ${ssoOnly ? ssoName : "Memberful"}`}
+      onClick={() => switchTo(away)}
+      disabled={busy}
+    />
   );
   const ssoLink = <AuthAlternative question={SSO_QUESTION} action={`Sign in with ${ssoName}`} href={ssoSignInPath(returnPath())} />;
   const passwordLink = <AuthAlternative question="Have a password?" action="Sign in with a password" onClick={() => switchTo("password")} disabled={busy} />;
@@ -202,10 +225,12 @@ export function SignInPage({ workspace, onSignedIn }: { workspace: SignedOutWork
       <AuthCard onAnimationEnd={(event) => event.target === event.currentTarget && setShaking(false)} className={shaking ? "motion-safe:animate-shake" : undefined}>
         {connections !== null && connections[0] !== undefined ? (
           <>
-            <AuthHeading title={`Sign in to ${workspace.account.name}`} logo={workspace.account.logo}>
+            <AuthHeading title={connectingMemberful ? "Connect Memberful" : `Sign in to ${workspace.account.name}`} logo={workspace.account.logo}>
               {connections.length > 1
                 ? `This workspace now uses ${connections.map(({ name }) => name).join(" and ")}. Connect your account at either to keep signing in.`
-                : `This workspace now uses ${connections[0].name}. Connect your ${connections[0].name} account to keep signing in.`}
+                : connectingMemberful
+                  ? `Your Ember password worked. Connect your Memberful account to finish signing in to ${workspace.account.name}.`
+                  : `This workspace now uses ${connections[0].name}. Connect your ${connections[0].name} account to keep signing in.`}
             </AuthHeading>
             <Button asChild className={PRIMARY_BUTTON}>
               <a href={connections[0].url}>Connect {connections[0].name}</a>
@@ -213,6 +238,14 @@ export function SignInPage({ workspace, onSignedIn }: { workspace: SignedOutWork
             {connections.slice(1).map(({ url, name }) => (
               <AuthAlternative key={name} question="Or" action={`Connect ${name}`} href={url} />
             ))}
+            <AuthAlternative
+              question=""
+              action="Cancel sign-in"
+              onClick={() => {
+                setConnections(null);
+                switchTo(membersOnly || ssoOnly ? away : "password");
+              }}
+            />
           </>
         ) : asGuest ? (
           <GuestSignIn logo={workspace.account.logo} onSignedIn={onSignedIn} onUsePassword={() => setAsGuest(false)} />
@@ -222,10 +255,10 @@ export function SignInPage({ workspace, onSignedIn }: { workspace: SignedOutWork
             emailAddress={codeAsked}
             onSignedIn={onSignedIn}
             onAskAgain={() => changeCodeAsked(null)}
-            onTaken={(why) => {
+            onTaken={() => {
               changeCodeAsked(null);
               switchTo("password");
-              setRefusal(why);
+              setConfirmation("Your code worked. An account here already uses this email. Enter your Ember password to continue.");
             }}
             onBusy={setBusy}
             onProblem={setProblem}
@@ -233,7 +266,11 @@ export function SignInPage({ workspace, onSignedIn }: { workspace: SignedOutWork
           />
         ) : (
           <>
-            <AuthHeading title={`Sign in to ${workspace.account.name}`} logo={workspace.account.logo}>Welcome back. Pick up the conversation.</AuthHeading>
+            <AuthHeading title={`Sign in to ${workspace.account.name}`} logo={workspace.account.logo}>
+              {confirmation ? (
+                <span id="confirm-account" role="status">{confirmation}</span>
+              ) : way === "code" ? "Use the email address on your Memberful account." : "Welcome back. Pick up the conversation."}
+            </AuthHeading>
             {way === "password" ? (
               <form
                 className={AUTH_FORM}
@@ -256,16 +293,20 @@ export function SignInPage({ workspace, onSignedIn }: { workspace: SignedOutWork
                     autoComplete="username"
                     placeholder="Enter your email address"
                     value={emailAddress}
-                    onChange={(event) => setEmailAddress(event.target.value)}
+                    onChange={(event) => {
+                      setConfirmation(null);
+                      setEmailAddress(event.target.value);
+                    }}
                     className={FIELD_INPUT}
                   />
                 </Field>
-                <Field id="password" label="Password" translation="password">
+                <Field id="password" label={confirmation ? "Ember password" : "Password"} translation="password">
                   {/* Uncontrolled, so what's typed never reaches its `value` attribute, where custom CSS could read it. */}
                   <Input
                     ref={passwordInput}
                     id="password"
                     type="password"
+                    aria-describedby={confirmation ? "confirm-account" : undefined}
                     required
                     autoFocus={emailAddress !== ""}
                     autoComplete="current-password"
@@ -301,14 +342,7 @@ export function SignInPage({ workspace, onSignedIn }: { workspace: SignedOutWork
             )}
             {way === "code" && <AuthAlternative question="Prefer Memberful's page?" action="Continue with Memberful" href={memberfulSignInPath(returnPath())} />}
             {membersOnly || ssoOnly ? (
-              way === "password" ? (
-                <AuthAlternative
-                  question={eitherOnly ? "No password?" : ssoOnly ? SSO_QUESTION : "Member?"}
-                  action={eitherOnly ? `Sign in with ${ssoName} or Memberful` : `Sign in with ${ssoOnly ? ssoName : "Memberful"}`}
-                  onClick={() => switchTo(away)}
-                  disabled={busy}
-                />
-              ) : (
+              way === "password" ? restrictedLink : (
                 <>
                   {/* While either signs people in, single sign-on's button comes first and Memberful's link here, and Memberful's form first and single sign-on's link here. */}
                   {way === "elsewhere" && eitherOnly && memberfulLink}

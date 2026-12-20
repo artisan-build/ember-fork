@@ -66,7 +66,7 @@ export function PasswordResetPage({ workspace }: { workspace: SignedOutWorkspace
   /** The address Ember was asked to email a code to, which the page then asks for, or null to ask for one. */
   const [asked, setAsked] = useState(arrival);
 
-  useTitle("Reset your password");
+  useTitle("Reset your Ember password");
 
   function changeAsked(address: string | null) {
     keepAsked(address);
@@ -77,7 +77,7 @@ export function PasswordResetPage({ workspace }: { workspace: SignedOutWorkspace
     return (
       <AuthPage workspace={workspace}>
         <AuthCard>
-          <AuthHeading title="Reset your password" logo={workspace.account.logo}>
+          <AuthHeading title="Reset your Ember password" logo={workspace.account.logo}>
             {CANT_EMAIL_CODES}
           </AuthHeading>
           <AuthAlternative question="Remembered it?" action="Sign in" href={signInWithPasswordPath(emailAddress)} />
@@ -136,8 +136,8 @@ function CodeRequest({ workspace, emailAddress, onChange, onAsked }: CodeRequest
     <AuthPage workspace={workspace}>
       {problem && <Problem>{problem}</Problem>}
       <AuthCard onAnimationEnd={(event) => event.target === event.currentTarget && setShaking(false)} className={shaking ? "motion-safe:animate-shake" : undefined}>
-        <AuthHeading title="Reset your password" logo={account.logo}>
-          Enter your email address, and Ember will email you a code to choose a new password with.
+        <AuthHeading title="Reset your Ember password" logo={account.logo}>
+          Enter the email address you use for {account.name}. Check your inbox for reset instructions.
         </AuthHeading>
         <form
           className={AUTH_FORM}
@@ -164,7 +164,7 @@ function CodeRequest({ workspace, emailAddress, onChange, onAsked }: CodeRequest
             />
           </Field>
           {siteKey !== null && <TurnstileCheck key={tries} siteKey={siteKey} onToken={setTurnstileToken} onUnavailable={() => setProblem(TURNSTILE_UNAVAILABLE)} />}
-          <SubmitButton disabled={busy || (siteKey !== null && turnstileToken === null)}>Email me a code</SubmitButton>
+          <SubmitButton disabled={busy || (siteKey !== null && turnstileToken === null)}>Request a reset code</SubmitButton>
         </form>
         <AuthAlternative question="Remembered it?" action="Sign in" href={signInWithPasswordPath(emailAddress)} />
       </AuthCard>
@@ -221,9 +221,8 @@ function NewPassword({ workspace, emailAddress, onAskAgain }: NewPasswordProps) 
     <AuthPage workspace={workspace}>
       {problem && <Problem>{problem}</Problem>}
       <AuthCard onAnimationEnd={(event) => event.target === event.currentTarget && setShaking(false)} className={shaking ? "motion-safe:animate-shake" : undefined}>
-        <AuthHeading title="Check your email" logo={workspace.account.logo}>
-          If {emailAddress} has an account here, Ember emailed it a code that works for {PASSWORD_RESET_CODE_MINUTES} minutes. If it hasn't arrived soon, look in your
-          spam folder.
+        <AuthHeading title="Choose a new password" logo={workspace.account.logo}>
+          If you receive a reset code at {emailAddress}, enter it here within {PASSWORD_RESET_CODE_MINUTES} minutes.
         </AuthHeading>
         <form
           className={AUTH_FORM}
@@ -235,7 +234,7 @@ function NewPassword({ workspace, emailAddress, onAskAgain }: NewPasswordProps) 
           {refusal && <Refusal>{refusal}</Refusal>}
           {/* So that a password manager saves the new password for this address. */}
           <input type="email" autoComplete="username" value={emailAddress} readOnly hidden />
-          <Field id="code" label="Code">
+          <Field id="code" label="Password reset code">
             <Input
               ref={codeInput}
               id="code"
@@ -247,7 +246,7 @@ function NewPassword({ workspace, emailAddress, onAskAgain }: NewPasswordProps) 
               className={FIELD_INPUT}
             />
           </Field>
-          <Field id="password" label="New password" translation="password">
+          <Field id="password" label="New Ember password" translation="password">
             <div className="relative">
               <Input
                 ref={passwordInput}
@@ -255,7 +254,7 @@ function NewPassword({ workspace, emailAddress, onAskAgain }: NewPasswordProps) 
                 type={showPassword ? "text" : "password"}
                 required
                 autoComplete="new-password"
-                placeholder="New password"
+                placeholder="New Ember password"
                 minLength={MIN_PASSWORD_LENGTH}
                 maxLength={MAX_PASSWORD_LENGTH}
                 aria-describedby="reset-password-help"
@@ -269,7 +268,7 @@ function NewPassword({ workspace, emailAddress, onAskAgain }: NewPasswordProps) 
           </Field>
           <SubmitButton disabled={busy}>Reset password</SubmitButton>
         </form>
-        <AuthAlternative question="Didn't get it?" action="Send another code" onClick={onAskAgain} disabled={busy} />
+        <AuthAlternative question="Didn't get it?" action="Request another code" onClick={onAskAgain} disabled={busy} />
         <AuthAlternative question="Remembered it?" action="Sign in" href={signInWithPasswordPath(emailAddress)} />
       </AuthCard>
     </AuthPage>

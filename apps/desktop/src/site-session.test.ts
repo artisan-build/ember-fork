@@ -78,7 +78,7 @@ describe("forgetSignInSessions", () => {
       cookie({ name: "parent_dot", domain: ".example.com", path: "/" }),
     ]);
 
-    await forgetSignInSessions("site-1", "https://chat.example.com");
+    expect(await forgetSignInSessions("site-1", "https://chat.example.com")).toBe(true);
 
     expect(fake.fromPartition).toHaveBeenCalledWith("persist:site-site-1");
     expect(fake.clearData).toHaveBeenCalledWith({
@@ -92,6 +92,22 @@ describe("forgetSignInSessions", () => {
     expect(fake.remove).toHaveBeenCalledWith("https://example.com/", "parent_dot");
     expect(fake.flushStore).toHaveBeenCalledTimes(1);
     expect(stillForgetting()).toBeNull();
+  });
+
+  it.each(["clearData", "get", "remove", "flushStore"] as const)("reports a failed %s without leaking cookie details or skipping independent cleanup", async (operation) => {
+    const warning = vi.spyOn(console, "warn").mockImplementation(() => {});
+    try {
+      fake.get.mockResolvedValue([cookie({}), cookie({ domain: "members.example.com" }), cookie({ domain: ".example.com" })]);
+      fake[operation].mockRejectedValueOnce(new Error("private cookie details"));
+      expect(await forgetSignInSessions("site-1", "https://chat.example.com")).toBe(false);
+      expect(warning).toHaveBeenCalledExactlyOnceWith(`Could not clear the previous sign-in during ${operation === "clearData" ? operation : "cookies." + operation}`);
+      expect(fake.get).toHaveBeenCalledTimes(1);
+      expect(fake.remove).toHaveBeenCalledTimes(operation === "get" ? 0 : 2);
+      expect(fake.flushStore).toHaveBeenCalledTimes(operation === "get" ? 0 : 1);
+      expect(stillForgetting()).toBeNull();
+    } finally {
+      warning.mockRestore();
+    }
   });
 
   it("skips flushStore when no foreign cookies remain after clearData", async () => {

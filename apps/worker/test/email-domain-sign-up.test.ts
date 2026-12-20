@@ -112,7 +112,7 @@ function fakeBinding(refusal: () => unknown = () => undefined, held?: Promise<vo
 }
 
 /** The links to join with on their way to each address: how many, and the last of them, which that address's next waits for. */
-type EmailsLinks = { emailsOnTheirWay: Map<string, { asked: number; last: Promise<unknown> }> };
+type EmailsLinks = { emailsOnTheirWay: Map<string, { asked: Map<string, number>; last: Promise<unknown> }> };
 
 /** Waits for the links the Workspace is emailing, which it emails once it has answered. */
 const emailed = () =>
@@ -552,7 +552,10 @@ describe("Join with an email domain", () => {
       await withWorkspaceEnv({ EMAIL: binding }, async () => {
         for (let n = 1; n <= EMAILS_PER_ADDRESS + 2; n++) expect((await ask(n % 2 ? "hal@example.org" : "HAL@example.org")).status).toBe(202);
         await vi.waitFor(() => expect(sent).toHaveLength(1));
-        expect(await runInDurableObject(workspaceStub(), (instance: Workspace) => (instance as unknown as EmailsLinks).emailsOnTheirWay.get("hal@example.org")?.asked)).toBe(EMAILS_PER_ADDRESS);
+        const pending = await runInDurableObject(workspaceStub(), (instance: Workspace) =>
+          (instance as unknown as EmailsLinks).emailsOnTheirWay.get("hal@example.org")?.asked.get("join"),
+        );
+        expect(pending).toBe(EMAILS_PER_ADDRESS);
         // Another address's is on its way all the same.
         expect((await ask("ann@example.org")).status).toBe(202);
         await vi.waitFor(() => expect(sent.map(({ to }) => to)).toEqual(["hal@example.org", "ann@example.org"]));

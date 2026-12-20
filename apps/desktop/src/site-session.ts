@@ -24,13 +24,13 @@ export function sessionOf(id: string, addressOf: () => string): Session {
 }
 
 /** The forgetting of sites' sessions under way, which the app finishes before it quits. */
-const forgetting = new Set<Promise<void>>();
+const forgetting = new Set<Promise<unknown>>();
 
 /** Keeps `work` in `forgetting` until it settles so the app finishes it before quitting (`stillForgetting`). */
-async function trackForgetting(work: Promise<void>): Promise<void> {
+async function trackForgetting<T>(work: Promise<T>): Promise<T> {
   forgetting.add(work);
   try {
-    await work;
+    return await work;
   } finally {
     forgetting.delete(work);
   }
@@ -47,9 +47,9 @@ export function forgetSession(id: string): Promise<void> {
  * keeping the site at `siteOrigin`'s own sign-in and storage intact, so signing in at Memberful or a
  * single sign-on provider starts afresh rather than reusing an earlier sign-in there.
  */
-export function forgetSignInSessions(id: string, siteOrigin: string): Promise<void> {
+export function forgetSignInSessions(id: string, siteOrigin: string): Promise<boolean> {
   const site = URL.parse(siteOrigin);
-  if (site === null || (site.protocol !== "http:" && site.protocol !== "https:")) return Promise.resolve();
+  if (site === null || (site.protocol !== "http:" && site.protocol !== "https:")) return Promise.resolve(false);
   const siteSession = sessions.get(id) ?? session.fromPartition(partitionOf(id));
   return trackForgetting(clearOtherSites(siteSession, site));
 }
@@ -80,22 +80,45 @@ export function otherSiteCookieUrl(cookie: Pick<Cookie, "domain" | "path" | "sec
  * subdomain (such as `members.example.com` beside `chat.example.com`) keeps its cookies unless
  * cookies for any host other than `site.hostname` are removed explicitly as well.
  */
-async function clearOtherSites(siteSession: Session, site: URL): Promise<void> {
-  await siteSession.clearData({
-    excludeOrigins: [site.origin],
-    dataTypes: ["cookies", "localStorage", "indexedDB"],
-    originMatchingMode: "origin-in-all-contexts",
-  });
-  const removals = (await siteSession.cookies.get({}))
+async function clearOtherSites(siteSession: Session, site: URL): Promise<boolean> {
+  // Keep trying independent steps. Electron errors may include cookie names or URLs, so log just the operation.
+  let cleared = true;
+  function failed(operation: string) {
+    console.warn(`Could not clear the previous sign-in during ${operation}`);
+    cleared = false;
+  }
+  try {
+    await siteSession.clearData({
+      excludeOrigins: [site.origin],
+      dataTypes: ["cookies", "localStorage", "indexedDB"],
+      originMatchingMode: "origin-in-all-contexts",
+    });
+  } catch {
+    failed("clearData");
+  }
+  let cookies: Cookie[];
+  try {
+    cookies = await siteSession.cookies.get({});
+  } catch {
+    failed("cookies.get");
+    return false;
+  }
+  const removals = cookies
     .map((cookie) => {
       const url = otherSiteCookieUrl(cookie, site.hostname);
       return url === null ? null : { url, name: cookie.name };
     })
     .filter((removal) => removal !== null);
   if (removals.length > 0) {
-    await Promise.all(removals.map(({ url, name }) => siteSession.cookies.remove(url, name)));
-    await siteSession.cookies.flushStore();
+    const results = await Promise.allSettled(removals.map(({ url, name }) => siteSession.cookies.remove(url, name)));
+    if (results.some(({ status }) => status === "rejected")) failed("cookies.remove");
+    try {
+      await siteSession.cookies.flushStore();
+    } catch {
+      failed("cookies.flushStore");
+    }
   }
+  return cleared;
 }
 
 /**
