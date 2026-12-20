@@ -2,12 +2,12 @@ import { BrowserWindow, dialog, nativeTheme, screen, shell, type IpcMainEvent, t
 import path from "node:path";
 import { pageAddress } from "./app-pages.ts";
 import { contextMenuOf } from "./context-menu.ts";
-import { destinationOf, mayBeMoving, mayBeSigningIn, onwardPassageOf, passageOf } from "./navigation.ts";
+import { destinationOf, isSignInPage, isSignInStart, mayBeMoving, mayBeSigningIn, onwardPassageOf, passageOf } from "./navigation.ts";
 import { SERVER_BAR, serverBarOf } from "./server-bar.ts";
 import { OPEN } from "./site-bridge.ts";
 import { checkSite, signsInAt } from "./site-check.ts";
 import { fetchFollowing, redirectOf } from "./site-fetch.ts";
-import { sessionOf } from "./site-session.ts";
+import { forgetSignInSessions, sessionOf } from "./site-session.ts";
 import type { Bounds, Site, Sites } from "./sites.ts";
 import { TITLE_BAR, titleBarOf } from "./title-bar.ts";
 
@@ -60,6 +60,8 @@ export class SiteWindows {
   #showingAtQuit = new Set<string>();
   /** The sites' own windows that the app's last quit is to close but hasn't yet. */
   #closingForQuit = new Set<BrowserWindow>();
+  /** In-flight clears of other sites' sign-in cookies and storage, per site id. */
+  readonly #clearing = new Map<string, Promise<void>>();
 
   constructor(sites: Sites) {
     this.#sites = sites;
@@ -222,6 +224,8 @@ export class SiteWindows {
     // How many times the window's page has moved, a room's link in the same page included, for a move the
     // app asks the site about first to tell whether the page has moved again since.
     let moves = 0;
+    // Whether the window is already on the site's sign-in page, so in-page state updates there don't clear again.
+    let onSignInPage = false;
 
     contents.on("did-start-navigation", ({ url, isMainFrame, isSameDocument }) => {
       if (!isMainFrame) return;
@@ -241,8 +245,19 @@ export class SiteWindows {
     };
 
     contents.on("will-navigate", (event) => {
-      const destination = destinationOf(event.url, address(), passingThrough);
-      if (destination === "window") return;
+      const site = address();
+      const destination = destinationOf(event.url, site, passingThrough);
+      if (destination === "window") {
+        if (this.#clearing.has(id) && isSignInStart(event.url, site)) {
+          event.preventDefault();
+          const asked = ++moves;
+          const target = event.url;
+          void this.#cleared(id).then(() => {
+            if (!contents.isDestroyed() && moves === asked) void contents.loadURL(target);
+          });
+        }
+        return;
+      }
       event.preventDefault();
       if (destination === "outside") leave(contents.getURL(), event.url);
     });
@@ -258,7 +273,11 @@ export class SiteWindows {
       if (destination === "outside") leave(loading, event.url);
     });
     contents.on("did-navigate", (_event, url) => {
-      if (URL.parse(url)?.origin === address()) passingThrough = null;
+      const site = address();
+      const returned = passingThrough !== null && URL.parse(url)?.origin === site;
+      if (returned) passingThrough = null;
+      onSignInPage = isSignInPage(url, site);
+      if (returned || onSignInPage) this.#forgetSignInSessions(id);
     });
     // The server bar on the site's signed-out pages, as each page is ready and as it moves within itself,
     // and, on a Mac, the title bar the preload draws, should the page draw none, as each is ready.
@@ -268,7 +287,11 @@ export class SiteWindows {
       if (PAGE_DRAWS_TITLE_BAR) contents.send(TITLE_BAR, titleBarOf(contents.getURL(), address()));
     });
     contents.on("did-navigate-in-page", (_event, url, isMainFrame) => {
-      if (isMainFrame) showServerBar(url);
+      if (!isMainFrame) return;
+      showServerBar(url);
+      const atSignIn = isSignInPage(url, address());
+      if (atSignIn && !onSignInPage) this.#forgetSignInSessions(id);
+      onSignInPage = atSignIn;
     });
     contents.setWindowOpenHandler(({ url }) => {
       const destination = destinationOf(url, address());
@@ -322,12 +345,32 @@ export class SiteWindows {
       const signsInThere = await signsInAt(this.#addressOf(id), origin, redirectOf);
       if (!leaving.stillWanted()) return;
       if (signsInThere) {
+        if (!this.#clearing.has(id)) this.#forgetSignInSessions(id);
+        await this.#cleared(id);
+        if (!leaving.stillWanted()) return;
         leaving.passThrough(origin);
         void contents.loadURL(url);
         return;
       }
     }
     await shell.openExternal(url);
+  }
+
+  /** Forgets other sites' sign-in cookies and storage for `id`, serializing overlapping clears. */
+  #forgetSignInSessions(id: string): void {
+    const address = this.#addressOf(id);
+    if (!address) return;
+    const previous = this.#clearing.get(id);
+    const run = () => forgetSignInSessions(id, this.#addressOf(id) || address).catch(() => undefined);
+    const pending: Promise<void> = (previous ? previous.then(run) : run()).finally(() => {
+      if (this.#clearing.get(id) === pending) this.#clearing.delete(id);
+    });
+    this.#clearing.set(id, pending);
+  }
+
+  /** Settles once any forgetting of other sites' sign-in sessions for `id` has finished. */
+  async #cleared(id: string): Promise<void> {
+    while (this.#clearing.has(id)) await this.#clearing.get(id);
   }
 
   /**

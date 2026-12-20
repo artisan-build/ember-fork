@@ -1,4 +1,4 @@
-import { app, dialog, session, shell, systemPreferences, type DownloadItem, type Event, type Session } from "electron";
+import { app, dialog, session, shell, systemPreferences, type Cookie, type DownloadItem, type Event, type Session } from "electron";
 import path from "node:path";
 import { servePages } from "./app-pages.ts";
 import { mayUse } from "./permissions.ts";
@@ -26,20 +26,77 @@ export function sessionOf(id: string, addressOf: () => string): Session {
 /** The forgetting of sites' sessions under way, which the app finishes before it quits. */
 const forgetting = new Set<Promise<void>>();
 
-/** Forgets the site with `id`'s sign-in, storage and cache, which the app finishes before it quits (`stillForgetting`). */
-export async function forgetSession(id: string): Promise<void> {
-  sessions.delete(id);
-  const forgotten = session.fromPartition(partitionOf(id)).clearData();
-  forgetting.add(forgotten);
+/** Keeps `work` in `forgetting` until it settles so the app finishes it before quitting (`stillForgetting`). */
+async function trackForgetting(work: Promise<void>): Promise<void> {
+  forgetting.add(work);
   try {
-    await forgotten;
+    await work;
   } finally {
-    forgetting.delete(forgotten);
+    forgetting.delete(work);
   }
+}
+
+/** Forgets the site with `id`'s sign-in, storage and cache, which the app finishes before it quits (`stillForgetting`). */
+export function forgetSession(id: string): Promise<void> {
+  sessions.delete(id);
+  return trackForgetting(session.fromPartition(partitionOf(id)).clearData());
+}
+
+/**
+ * Forgets sign-in cookies and storage kept for any other site in the session of the site with `id`,
+ * keeping the site at `siteOrigin`'s own sign-in and storage intact, so signing in at Memberful or a
+ * single sign-on provider starts afresh rather than reusing an earlier sign-in there.
+ */
+export function forgetSignInSessions(id: string, siteOrigin: string): Promise<void> {
+  const site = URL.parse(siteOrigin);
+  if (site === null || (site.protocol !== "http:" && site.protocol !== "https:")) return Promise.resolve();
+  const siteSession = sessions.get(id) ?? session.fromPartition(partitionOf(id));
+  return trackForgetting(clearOtherSites(siteSession, site));
 }
 
 /** Settles once the sessions being forgotten are, or null while none is. */
 export const stillForgetting = (): Promise<unknown> | null => (forgetting.size === 0 ? null : Promise.allSettled(forgetting));
+
+/** A host name normalized for comparison: lowercase, without a leading dot or IPv6 brackets. */
+const normalizedHost = (host: string) => host.replace(/^\./, "").replace(/^\[|\]$/g, "").toLowerCase();
+
+/**
+ * The URL to pass to Electron's `cookies.remove` for `cookie` if it belongs to another host than
+ * `siteHost`, or null when it belongs to `siteHost` itself (or has no domain).
+ */
+export function otherSiteCookieUrl(cookie: Pick<Cookie, "domain" | "path" | "secure">, siteHost: string): string | null {
+  if (!cookie.domain) return null;
+  if (normalizedHost(cookie.domain) === normalizedHost(siteHost)) return null;
+  const rawHost = cookie.domain.replace(/^\./, "");
+  if (!rawHost) return null;
+  const host = rawHost.includes(":") && !rawHost.startsWith("[") ? `[${rawHost}]` : rawHost;
+  const cookiePath = cookie.path?.startsWith("/") ? cookie.path : "/";
+  return `${cookie.secure ? "https" : "http"}://${host}${cookiePath}`;
+}
+
+/**
+ * Clears cookies, localStorage and IndexedDB for every site other than `site` in `siteSession`.
+ * Chromium's `clearData` matches cookies by registrable domain, so a sign-in provider on a sibling
+ * subdomain (such as `members.example.com` beside `chat.example.com`) keeps its cookies unless
+ * cookies for any host other than `site.hostname` are removed explicitly as well.
+ */
+async function clearOtherSites(siteSession: Session, site: URL): Promise<void> {
+  await siteSession.clearData({
+    excludeOrigins: [site.origin],
+    dataTypes: ["cookies", "localStorage", "indexedDB"],
+    originMatchingMode: "origin-in-all-contexts",
+  });
+  const removals = (await siteSession.cookies.get({}))
+    .map((cookie) => {
+      const url = otherSiteCookieUrl(cookie, site.hostname);
+      return url === null ? null : { url, name: cookie.name };
+    })
+    .filter((removal) => removal !== null);
+  if (removals.length > 0) {
+    await Promise.all(removals.map(({ url, name }) => siteSession.cookies.remove(url, name)));
+    await siteSession.cookies.flushStore();
+  }
+}
 
 /**
  * Lets the site's own pages use what `mayUse` allows, and nothing else, asking macOS first for the camera

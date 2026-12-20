@@ -7,8 +7,10 @@ import {
   MEMBERFUL_SIGN_IN_PROBLEMS,
   memberfulSignInPath,
   PASSWORD_RESET_PATH,
+  PASSWORD_SIGN_IN_WAY,
   SIGN_IN_LIMITED,
   SIGN_IN_REJECTED,
+  SIGN_IN_WAY_PARAM,
   SIGN_UP_PATH,
   signsUpOpenly,
   signsUpWithEmailDomain,
@@ -50,6 +52,25 @@ function problemOnArrival(): { text: string; taken: boolean } | null {
   const sso = ssoOutcomeOnArrival();
   if (sso !== null && sso !== SSO_CONNECTED) return { text: SSO_SIGN_IN_PROBLEMS[sso], taken: sso === "taken" };
   return null;
+}
+
+/** Whether this page's address asked to open on the email and password form (`?way=password`). */
+function passwordWayOnArrival(): boolean {
+  return new URLSearchParams(location.search).get(SIGN_IN_WAY_PARAM) === PASSWORD_SIGN_IN_WAY;
+}
+
+/** Takes `names` out of this page's address, keeping its history state, fragment and any other parameters. */
+function forgetQueryParams(...names: string[]): void {
+  const params = new URLSearchParams(location.search);
+  let changed = false;
+  for (const name of names) {
+    if (!params.has(name)) continue;
+    params.delete(name);
+    changed = true;
+  }
+  if (!changed) return;
+  const search = params.toString();
+  history.replaceState(history.state, "", `${location.pathname}${search ? `?${search}` : ""}${location.hash}`);
 }
 
 /**
@@ -101,14 +122,16 @@ export function SignInPage({ workspace, onSignedIn }: { workspace: SignedOutWork
   const [asGuest, setAsGuest] = useState(false);
   /** The address Ember was asked to email a code to, which the card then asks for, or null to ask for an address. */
   const [codeAsked, setCodeAsked] = useState(() => (codes ? memberfulCodeAskedOnArrival() : null));
-  // The card asks for a code Ember was asked to email still, and someone whose email address elsewhere is someone's here for that someone's password.
-  const [way, setWay] = useState<Way>(() => (codeAsked !== null ? "code" : !(membersOnly || ssoOnly) || arrival?.taken === true ? "password" : away));
+  // The card asks for a code Ember was asked to email still, and someone whose email address elsewhere is someone's here, or whose link asked for it, for a password.
+  const [way, setWay] = useState<Way>(() =>
+    codeAsked !== null ? "code" : !(membersOnly || ssoOnly) || arrival?.taken === true || passwordWayOnArrival() ? "password" : away,
+  );
   const [emailAddress, setEmailAddress] = useState(() => codeAsked ?? new URLSearchParams(location.search).get("email_address") ?? "");
   const [busy, setBusy] = useState(false);
   const [shaking, setShaking] = useState(false);
-  const [problem, setProblem] = useState<string | null>(() => arrival?.text ?? joiningProblemOnArrival());
-  /** Why the last sign-in was refused, said at the top of the form. */
-  const [refusal, setRefusal] = useState<string | null>(null);
+  const [problem, setProblem] = useState<string | null>(() => (arrival && !arrival.taken ? arrival.text : joiningProblemOnArrival()));
+  /** Why the last sign-in was refused, or why an account elsewhere couldn't be matched without a password, said at the top of the form. */
+  const [refusal, setRefusal] = useState<string | null>(() => (arrival?.taken ? arrival.text : null));
   const [connections, setConnections] = useState<Connection[] | null>(null);
   const passwordInput = useRef<HTMLInputElement>(null);
 
@@ -117,7 +140,8 @@ export function SignInPage({ workspace, onSignedIn }: { workspace: SignedOutWork
     forgetMemberfulOutcome();
     forgetSsoOutcome();
     forgetJoiningProblem();
-  }, []);
+    forgetQueryParams(...(arrival?.taken ? [SIGN_IN_WAY_PARAM, "email_address"] : [SIGN_IN_WAY_PARAM]));
+  }, [arrival]);
 
   function connect(asked: Connection[]) {
     setBusy(false);
@@ -132,8 +156,9 @@ export function SignInPage({ workspace, onSignedIn }: { workspace: SignedOutWork
     if (address !== null) setEmailAddress(address);
   }
 
-  /** Asks for `next` in place of what the card asks for now, forgetting why the last try was refused. */
+  /** Asks for `next` in place of what the card asks for now, forgetting what went wrong on the last try. */
   function switchTo(next: Way) {
+    setProblem(null);
     setRefusal(null);
     setWay(next);
   }
@@ -227,7 +252,7 @@ export function SignInPage({ workspace, onSignedIn }: { workspace: SignedOutWork
                     id="email_address"
                     type="email"
                     required
-                    autoFocus
+                    autoFocus={emailAddress === ""}
                     autoComplete="username"
                     placeholder="Enter your email address"
                     value={emailAddress}
@@ -242,6 +267,7 @@ export function SignInPage({ workspace, onSignedIn }: { workspace: SignedOutWork
                     id="password"
                     type="password"
                     required
+                    autoFocus={emailAddress !== ""}
                     autoComplete="current-password"
                     placeholder="Enter your password"
                     maxLength={MAX_PASSWORD_LENGTH}

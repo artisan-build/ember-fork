@@ -27,10 +27,10 @@ import {
   type ProfileAnswer,
 } from "@ember/protocol";
 import { evictDurableObject, runInDurableObject } from "cloudflare:test";
-import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, onTestFinished, vi } from "vitest";
 import type { Env } from "../src/env";
 import type { Workspace } from "../src/workspace";
-import { api, apiWith, cookieOf, freshDeploy, shown, signIn, withWorkspaceEnv, workspaceSql, workspaceStub, type Session } from "./support";
+import { api, apiWith, cookieOf, countAddressesToEmail, freshDeploy, shown, signIn, withWorkspaceEnv, workspaceSql, workspaceStub, type Session } from "./support";
 
 const ada = { name: "Ada Lovelace", emailAddress: "ada@example.com", password: "analytical engine" };
 
@@ -321,7 +321,9 @@ describe("Sign in with a code Ember emails a Memberful member", () => {
       expect(row).toMatchObject({ email_address: "katherine@example.com", site: SITE, attempts: 0 });
       expect(row!.code_digest).not.toContain(code);
       expect(Date.parse(row!.expires_at as string) - Date.parse(row!.created_at as string)).toBe(PASSWORD_RESET_CODE_MINUTES * 60 * 1000);
-      expect(await workspaceSql("SELECT email_address, count FROM email_link_requests")).toEqual([{ email_address: "katherine@example.com", count: 1 }]);
+      expect(await workspaceSql("SELECT kind, email_address, count FROM email_request_buckets")).toEqual([
+        { kind: "memberful_code", email_address: "katherine@example.com", count: 1 },
+      ]);
     });
 
     it("brands code emails with the workspace's theme and custom domain", async () => {
@@ -343,7 +345,7 @@ describe("Sign in with a code Ember emails a Memberful member", () => {
       expect(await asked("nobody@example.com")).toEqual([]);
       expect(askedAfter(site.requests)).toEqual(["schema", "nobody@example.com"]);
       expect(await count("memberful_codes")).toBe(0);
-      expect(await count("email_link_requests")).toBe(0);
+      expect(await count("email_request_buckets")).toBe(0);
     });
 
     it("reads the schema once, while the site and API key stay the same", async () => {
@@ -382,19 +384,81 @@ describe("Sign in with a code Ember emails a Memberful member", () => {
       await codeFor("katherine@example.com");
     });
 
-    it(`emails an address ${EMAILS_PER_ADDRESS} times an hour, whoever asks, counting with the links to join and codes to reset a password Ember emails it`, async () => {
+    it(`emails an address at most ${EMAILS_PER_ADDRESS} unspent codes an hour, and forgives a slot once one is spent`, async () => {
       await setUp();
       const site = fakeMemberful();
       const sent = await emailing(async () => {
         for (let n = 0; n <= EMAILS_PER_ADDRESS; n++) expect((await ask("katherine@example.com")).status).toBe(202);
       });
       expect(sent).toHaveLength(EMAILS_PER_ADDRESS);
-      expect(await workspaceSql("SELECT count FROM email_link_requests")).toEqual([{ count: EMAILS_PER_ADDRESS }]);
+      expect(await workspaceSql("SELECT kind, count FROM email_request_buckets")).toEqual([{ kind: "memberful_code", count: EMAILS_PER_ADDRESS }]);
       // Memberful isn't asked about an address Ember wouldn't email.
       expect(askedAfter(site.requests)).toEqual(["schema", ...Array<string>(EMAILS_PER_ADDRESS).fill("katherine@example.com")]);
-      // Only the code emailed last works.
+      // Only the code emailed last works, and spending it frees a slot in the memberful_code bucket.
       await expectWrong(await signInWith("katherine@example.com", codeIn(sent[0]!)));
       expect((await signInWith("katherine@example.com", codeIn(sent.at(-1)!))).status).toBe(201);
+      expect(await workspaceSql("SELECT kind, count FROM email_request_buckets")).toEqual([{ kind: "memberful_code", count: EMAILS_PER_ADDRESS - 1 }]);
+      // A new sign-in code goes out right away, and a further unspent ask is capped again.
+      expect(await asked("katherine@example.com")).toHaveLength(1);
+      expect(await asked("katherine@example.com")).toEqual([]);
+      expect(await workspaceSql("SELECT kind, count FROM email_request_buckets")).toEqual([{ kind: "memberful_code", count: EMAILS_PER_ADDRESS }]);
+    });
+
+    it("keeps Memberful sign-in codes in their own bucket, so exhausting them does not block password resets, join links, or connection codes", async () => {
+      const administrator = await setUp({ memberful: false });
+      const member = await joinWithLink();
+      await change(administrator, { emailDomains: ["example.com"], settings: { emailDomainSignUp: true, memberfulJoin: true, memberfulSignIn: false } });
+      fakeMemberful();
+
+      // Exhaust all unspent Memberful sign-in codes for Katherine.
+      const signInCodes = await emailing(async () => {
+        for (let n = 0; n <= EMAILS_PER_ADDRESS; n++) expect((await ask("katherine@example.com")).status).toBe(202);
+      });
+      expect(signInCodes).toHaveLength(EMAILS_PER_ADDRESS);
+
+      // Password reset emails still go out for Katherine.
+      const resetEmails = await emailing(async () => {
+        const response = await apiWith(KEYS, "/api/password_resets", {
+          method: "POST",
+          headers: { "CF-Connecting-IP": nextAddress() },
+          body: JSON.stringify({ emailAddress: "katherine@example.com" }),
+        });
+        expect(response.status).toBe(202);
+      });
+      expect(resetEmails).toMatchObject([{ subject: "Reset your password at Ember" }]);
+
+      // Email-domain join links still go out for Katherine.
+      const workspace = await countAddressesToEmail();
+      onTestFinished(workspace.stop);
+      const joinEmails = await emailing(async () => {
+        const response = await api("/api/email_links", {
+          method: "POST",
+          headers: { "CF-Connecting-IP": nextAddress() },
+          body: JSON.stringify({ emailAddress: "katherine@example.com" }),
+        });
+        expect(response.status).toBe(202);
+        await workspace.told(1);
+      });
+      expect(joinEmails).toMatchObject([{ subject: "You already have an account at Ember" }]);
+
+      // Once Memberful is members only, connection codes still go out for Katherine too.
+      await change(administrator, { settings: { memberfulSignIn: true } });
+      const connectionEmails = await emailing(async () => {
+        const response = await apiWith(KEYS, MEMBERFUL_CONNECTION_CODES_PATH, {
+          method: "POST",
+          headers: { ...as(member), "CF-Connecting-IP": nextAddress() },
+          body: JSON.stringify({ currentPassword: PASSWORD, emailAddress: "katherine@example.com" }),
+        });
+        expect(response.status).toBe(202);
+      });
+      expect(connectionEmails).toMatchObject([{ subject: "Connect Memberful to Ember" }]);
+
+      expect(await workspaceSql("SELECT kind, email_address, count FROM email_request_buckets ORDER BY kind")).toEqual([
+        { kind: "join", email_address: "katherine@example.com", count: 1 },
+        { kind: "memberful_code", email_address: "katherine@example.com", count: EMAILS_PER_ADDRESS },
+        { kind: "memberful_connection_code", email_address: "katherine@example.com", count: 1 },
+        { kind: "password_reset", email_address: "katherine@example.com", count: 1 },
+      ]);
     });
 
     it("counts no email the provider refuses, which changes no code", async () => {
@@ -406,7 +470,7 @@ describe("Sign in with a code Ember emails a Memberful member", () => {
         () => new Error("The provider refused it"),
       );
       expect(sent).toHaveLength(1);
-      expect(await workspaceSql("SELECT count FROM email_link_requests")).toEqual([{ count: 1 }]);
+      expect(await workspaceSql("SELECT kind, count FROM email_request_buckets")).toEqual([{ kind: "memberful_code", count: 1 }]);
       expect((await signInWith("katherine@example.com", code)).status).toBe(201);
     });
 
@@ -468,7 +532,9 @@ describe("Sign in with a code Ember emails a Memberful member", () => {
       const katherineHere = await signedInAs(response);
       expect(katherineHere.name).toBe("Katherine Johnson");
       expect(await workspaceSql("SELECT issuer, subject, user_id FROM identities")).toEqual([{ issuer: SITE, subject: "4242", user_id: katherineHere.id }]);
-      expect(await workspaceSql("SELECT email_address FROM users WHERE id = ?", katherineHere.id)).toEqual([{ email_address: "katherine@example.com" }]);
+      expect(await workspaceSql("SELECT email_address, email_verified_at FROM users WHERE id = ?", katherineHere.id)).toEqual([
+        { email_address: "katherine@example.com", email_verified_at: expect.any(String) },
+      ]);
       expect(await count("memberful_codes")).toBe(0);
       await expectWrong(await signInWith("katherine@example.com", code));
     });
@@ -575,6 +641,65 @@ describe("Sign in with a code Ember emails a Memberful member", () => {
         expect(changed.status, await changed.clone().text()).toBe(200);
       }
       await expectTaken(await signInWith("katherine@example.com", await codeFor("katherine@example.com")));
+    });
+
+    it("auto-links a non-admin after resetting their password with an emailed code, but not after CLI recovery and never for an administrator", async () => {
+      const administrator = await setUp({ memberful: false });
+      const member = await joinWithLink();
+      await change(administrator, { settings: { memberfulJoin: true, memberfulSignIn: true } });
+      fakeMemberful([katherine, { ...dorothy, email: ada.emailAddress }]);
+
+      // Before verification, Katherine's join-link account is unverified and gets "taken".
+      await expectTaken(await signInWith("katherine@example.com", await codeFor("katherine@example.com")));
+
+      // CLI recovery does not verify email_verified_at, so Memberful code sign-in still asks for her password.
+      await runInDurableObject(workspaceStub(), (workspace: Workspace) => workspace.resetPassword(katherine.email!, "recovery digest"));
+      expect(await workspaceSql("SELECT email_verified_at FROM users WHERE id = ?", member.user.id)).toEqual([{ email_verified_at: null }]);
+      await expectTaken(await signInWith("katherine@example.com", await codeFor("katherine@example.com")));
+
+      // Completing a password reset via emailed code proves ownership of the address, enabling auto-linking.
+      const [resetEmail] = await emailing(async () => {
+        const askedReset = await apiWith(KEYS, "/api/password_resets", {
+          method: "POST",
+          headers: { "CF-Connecting-IP": nextAddress() },
+          body: JSON.stringify({ emailAddress: katherine.email }),
+        });
+        expect(askedReset.status).toBe(202);
+      });
+      const resetDone = await apiWith(KEYS, "/api/password_resets", {
+        method: "PUT",
+        headers: { "CF-Connecting-IP": nextAddress() },
+        body: JSON.stringify({ emailAddress: katherine.email, code: codeIn(resetEmail!), password: "new verified password" }),
+      });
+      expect(resetDone.status).toBe(200);
+      expect(await workspaceSql("SELECT email_verified_at FROM users WHERE id = ?", member.user.id)).toEqual([{ email_verified_at: expect.any(String) }]);
+
+      const linked = await signInWith("katherine@example.com", await codeFor("katherine@example.com"));
+      expect(linked.status, await linked.clone().text()).toBe(201);
+      expect((await signedInAs(linked)).id).toBe(member.user.id);
+      expect(await workspaceSql("SELECT subject, user_id FROM identities")).toEqual([{ subject: "4242", user_id: member.user.id }]);
+
+      // An administrator who completes a password reset via emailed code still never auto-links.
+      const [adminResetEmail] = await emailing(async () => {
+        const askedReset = await apiWith(KEYS, "/api/password_resets", {
+          method: "POST",
+          headers: { "CF-Connecting-IP": nextAddress() },
+          body: JSON.stringify({ emailAddress: ada.emailAddress }),
+        });
+        expect(askedReset.status).toBe(202);
+      });
+      const adminResetDone = await apiWith(KEYS, "/api/password_resets", {
+        method: "PUT",
+        headers: { "CF-Connecting-IP": nextAddress() },
+        body: JSON.stringify({ emailAddress: ada.emailAddress, code: codeIn(adminResetEmail!), password: "new admin password" }),
+      });
+      expect(adminResetDone.status).toBe(201);
+      expect(await workspaceSql("SELECT email_verified_at FROM users WHERE id = ?", administrator.user.id)).toEqual([{ email_verified_at: expect.any(String) }]);
+      const adminAttempt = await signInWith(ada.emailAddress, await codeFor(ada.emailAddress));
+      expect(adminAttempt.status).toBe(403);
+      expect(await adminAttempt.json()).toEqual({ error: MEMBERFUL_SIGN_IN_PROBLEMS.taken, field: "password" });
+      expect(adminAttempt.headers.get("Set-Cookie")).toBeNull();
+      expect(await workspaceSql("SELECT subject, user_id FROM identities")).toEqual([{ subject: "4242", user_id: member.user.id }]);
     });
 
     it("never connects an administrator's account by their address, asking for their password, as they connect Memberful from their profile", async () => {
@@ -766,7 +891,9 @@ describe("Connect Memberful from your profile with a code Ember emails", () => {
     expect(row).toMatchObject({ user_id: member.user.id, email_address: "katherine@example.com", site: SITE, attempts: 0 });
     expect(row!.code_digest).not.toContain(code);
     expect(Date.parse(row!.expires_at as string) - Date.parse(row!.created_at as string)).toBe(PASSWORD_RESET_CODE_MINUTES * 60 * 1000);
-    expect(await workspaceSql("SELECT email_address, count FROM email_link_requests")).toEqual([{ email_address: "katherine@example.com", count: 1 }]);
+    expect(await workspaceSql("SELECT kind, email_address, count FROM email_request_buckets")).toEqual([
+      { kind: "memberful_connection_code", email_address: "katherine@example.com", count: 1 },
+    ]);
     // It's no code to sign in with.
     await expectWrong(await signInWith("katherine@example.com", code));
 
@@ -777,6 +904,9 @@ describe("Connect Memberful from your profile with a code Ember emails", () => {
     expect(profile.memberful).toEqual({ membersOnly: true, connected: { name: "Katherine Johnson", emailAddress: "katherine@example.com" } });
     expect(await workspaceSql("SELECT issuer, subject, user_id, via FROM identities")).toEqual([{ issuer: SITE, subject: "4242", user_id: member.user.id, via: "memberful" }]);
     expect(await count("memberful_connection_codes")).toBe(0);
+    expect(await workspaceSql("SELECT kind, email_address, count FROM email_request_buckets")).toEqual([
+      { kind: "memberful_connection_code", email_address: "katherine@example.com", count: 0 },
+    ]);
     expect((await api("/api/me", { headers: as(member) })).status).toBe(200);
 
     // From then on a code to sign in with signs her in as herself, and there's nothing more to connect.
@@ -917,7 +1047,32 @@ describe("Connect Memberful from your profile with a code Ember emails", () => {
     expect(await askedToConnect(member, "nobody@example.com")).toEqual([]);
     expect(askedAfter(site.requests)).toEqual(["schema", "nobody@example.com"]);
     expect(await count("memberful_connection_codes")).toBe(0);
-    expect(await count("email_link_requests")).toBe(0);
+    expect(await count("email_request_buckets")).toBe(0);
+  });
+
+  it(`caps unspent connection codes at ${EMAILS_PER_ADDRESS} an hour and forgives a slot once one is spent`, async () => {
+    const { member } = await fromBefore();
+    const site = fakeMemberful([{ ...katherine, subscriptions: [{ active: false }] }]);
+    const sent = await emailing(async () => {
+      for (let n = 0; n <= EMAILS_PER_ADDRESS; n++) {
+        expect((await askToConnect(member, { currentPassword: PASSWORD, emailAddress: "katherine@example.com" })).status).toBe(202);
+      }
+    });
+    expect(sent).toHaveLength(EMAILS_PER_ADDRESS);
+    expect(await workspaceSql("SELECT kind, count FROM email_request_buckets")).toEqual([
+      { kind: "memberful_connection_code", count: EMAILS_PER_ADDRESS },
+    ]);
+
+    // Spending the last code frees a slot even when Memberful refuses the connection for an inactive subscription.
+    await expectRefused(await connectWith(member, "katherine@example.com", codeIn(sent.at(-1)!)), MEMBERFUL_SIGN_IN_PROBLEMS.membership);
+    expect(await workspaceSql("SELECT kind, count FROM email_request_buckets")).toEqual([
+      { kind: "memberful_connection_code", count: EMAILS_PER_ADDRESS - 1 },
+    ]);
+
+    // Once active, Katherine can request another connection code right away and connect.
+    site.members = [katherine];
+    const freshCode = await connectionCodeFor(member);
+    expect((await connectWith(member, "katherine@example.com", freshCode)).status).toBe(200);
   });
 
   it("connects nothing with a code emailed for another Memberful site than the one Ember has the keys to now", async () => {

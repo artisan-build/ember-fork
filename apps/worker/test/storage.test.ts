@@ -23,6 +23,7 @@ const TABLES: Record<Exclude<Scope, "search">, string[]> = {
     "deleted_rooms",
     "email_link_requests",
     "email_links",
+    "email_request_buckets",
     "favorites",
     "identities",
     "memberful_codes",
@@ -496,6 +497,70 @@ describe("Durable Object SQLite or D1", () => {
       { session_id: "phone", ip_address: "2001:db8::7" },
     ]);
     expect(forgotten).toEqual([{ session_id: "phone", ip_address: "2001:db8::7" }]);
+  });
+
+  it("backfills email_verified_at for pre-0079 invited users without re-verifying post-0079 users who cleared it", async () => {
+    const migrateBefore = (state: DurableObjectState) => {
+      const { sql } = state.storage;
+      sql.exec("CREATE TABLE d1_migrations (id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT UNIQUE)");
+      for (const { name, sql: migration } of MIGRATIONS.filter(({ scope, name }) => scope === "workspace" && name < "0102")) {
+        sql.exec(migration);
+        sql.exec("INSERT INTO d1_migrations (name) VALUES (?)", name);
+      }
+      return sql;
+    };
+
+    // Workspace with both pre-0079 and post-0079 users: only invited users created before the earliest recorded email_verified_at are backfilled.
+    const mixed = await freshRoom("verified-invited-mixed");
+    const mixedRows = await runInDurableObject(roomStub(mixed), (_room, state: DurableObjectState) => {
+      const sql = migrateBefore(state);
+      const insertUser = (id: string, email: string | null, invitedBy: string | null, verifiedAt: string | null, createdAt: string) =>
+        sql.exec(
+          `INSERT INTO users (id, name, email_address, invited_by, email_verified_at, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?)`,
+          id,
+          id,
+          email,
+          invitedBy,
+          verifiedAt,
+          createdAt,
+          createdAt,
+        );
+      insertUser("admin", "ada@example.com", null, null, "2026-01-01T00:00:00.000Z");
+      insertUser("pre-invited", "pre@example.com", "admin", null, "2026-02-01T00:00:00.000Z");
+      insertUser("pre-open", "open@example.com", null, null, "2026-02-02T00:00:00.000Z");
+      insertUser("pre-deleted", null, "admin", null, "2026-02-03T00:00:00.000Z");
+      insertUser("post-verified", "verified@example.com", "admin", "2026-03-01T00:00:00.000Z", "2026-03-01T00:00:00.000Z");
+      insertUser("post-edited-email", "edited@example.com", "admin", null, "2026-03-05T00:00:00.000Z");
+      migrate(state.storage, "workspace");
+      return sql.exec("SELECT id, email_verified_at FROM users ORDER BY id").toArray();
+    });
+    expect(mixedRows).toEqual([
+      { id: "admin", email_verified_at: null },
+      { id: "post-edited-email", email_verified_at: null },
+      { id: "post-verified", email_verified_at: "2026-03-01T00:00:00.000Z" },
+      { id: "pre-deleted", email_verified_at: null },
+      { id: "pre-invited", email_verified_at: "2026-02-01T00:00:00.000Z" },
+      { id: "pre-open", email_verified_at: null },
+    ]);
+
+    // Workspace where nobody has email_verified_at yet (all pre-0079): every invited user with an email address is backfilled.
+    const legacy = await freshRoom("verified-invited-legacy");
+    const legacyRows = await runInDurableObject(roomStub(legacy), (_room, state: DurableObjectState) => {
+      const sql = migrateBefore(state);
+      sql.exec(
+        `INSERT INTO users (id, name, email_address, invited_by, email_verified_at, created_at, updated_at) VALUES
+          ('admin', 'Ada', 'ada@example.com', NULL, NULL, '2026-01-01T00:00:00.000Z', '2026-01-01T00:00:00.000Z'),
+          ('invited', 'Grace', 'grace@example.com', 'admin', NULL, '2026-01-05T00:00:00.000Z', '2026-01-05T00:00:00.000Z'),
+          ('deleted', 'Gone', NULL, 'admin', NULL, '2026-01-06T00:00:00.000Z', '2026-01-06T00:00:00.000Z')`,
+      );
+      migrate(state.storage, "workspace");
+      return sql.exec("SELECT id, email_verified_at FROM users ORDER BY id").toArray();
+    });
+    expect(legacyRows).toEqual([
+      { id: "admin", email_verified_at: null },
+      { id: "deleted", email_verified_at: null },
+      { id: "invited", email_verified_at: "2026-01-05T00:00:00.000Z" },
+    ]);
   });
 
   it("gives a search index from before its indexes by room those, so a search of filters alone finds what it held", async () => {

@@ -88,10 +88,11 @@ describe("Sign in with email and password", () => {
     expect(screen.getByRole("heading", { name: "Sign in to Analytical Engines" })).toBeInTheDocument();
   });
 
-  it("fills in the email address its link gives", () => {
+  it("fills in the email address its link gives and focuses the password", () => {
     history.replaceState(null, "", "/session/new?email_address=ada%40example.com");
     render(<SignInPage workspace={workspace} onSignedIn={vi.fn()} />, { wrapper: FlashProvider });
     expect(screen.getByLabelText("Email address")).toHaveValue("ada@example.com");
+    expect(screen.getByLabelText("Password")).toHaveFocus();
   });
 
   it("signs in with them", async () => {
@@ -307,11 +308,33 @@ describe("Sign in with Memberful", () => {
   it("says why signing in with Memberful didn't work, once, taking it out of the address", () => {
     history.replaceState(null, "", "/session/new?memberful=membership&email_address=ada%40example.com#top");
     render(<SignInPage workspace={withMemberful} onSignedIn={vi.fn()} />, { wrapper: FlashProvider });
-    expect(screen.getByRole("alert")).toHaveTextContent("Your Memberful account has no active membership.");
+    const alert = screen.getByRole("alert");
+    expect(alert).toHaveTextContent("Your Memberful account has no active membership.");
+    expect(card()).not.toContainElement(alert);
     expect(`${location.pathname}${location.search}${location.hash}`).toBe("/session/new?email_address=ada%40example.com#top");
 
     cleanup();
     render(<SignInPage workspace={withMemberful} onSignedIn={vi.fn()} />, { wrapper: FlashProvider });
+    expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+  });
+
+  it("shows non-taken Memberful failures above the card and clears them when switching ways", async () => {
+    const user = userEvent.setup();
+    history.replaceState(null, "", "/session/new?memberful=failed");
+    render(<SignInPage workspace={withMemberful} onSignedIn={vi.fn()} />, { wrapper: FlashProvider });
+    const alert = screen.getByRole("alert");
+    expect(alert).toHaveTextContent(MEMBERFUL_SIGN_IN_PROBLEMS.failed);
+    expect(card()).not.toContainElement(alert);
+
+    await user.click(screen.getByRole("button", { name: "Sign in with a password" }));
+    expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+
+    // Switching back clears a server failure banner over the card too.
+    respond(500, { error: "Something went wrong" });
+    await signIn("correct horse");
+    const serverAlert = await screen.findByRole("alert");
+    expect(card()).not.toContainElement(serverAlert);
+    await user.click(screen.getByRole("button", { name: "Sign in with Memberful" }));
     expect(screen.queryByRole("alert")).not.toBeInTheDocument();
   });
 
@@ -445,9 +468,33 @@ describe("Connect Memberful", () => {
   ])("asks for a password at once when someone here has the Memberful email address already, while Memberful %s", (_, workspace) => {
     history.replaceState(null, "", "/session/new?memberful=taken");
     render(<SignInPage workspace={workspace} onSignedIn={vi.fn()} />, { wrapper: FlashProvider });
-    expect(screen.getByRole("alert")).toHaveTextContent(MEMBERFUL_SIGN_IN_PROBLEMS.taken);
+    const alert = screen.getByRole("alert");
+    expect(alert).toHaveTextContent(MEMBERFUL_SIGN_IN_PROBLEMS.taken);
+    expect(alert).toHaveAttribute("id", "sign-in-error");
+    expect(alert.closest("form")!.firstElementChild).toBe(alert);
     expect(screen.getByLabelText("Email address")).toHaveFocus();
     expect(screen.getByLabelText("Password")).toBeInTheDocument();
+    expect(location.search).toBe("");
+  });
+
+  it("prefills the email address, focuses password, shows the notice inline, and strips memberful and email_address on ?memberful=taken", async () => {
+    const user = userEvent.setup();
+    history.replaceState({ kept: 1 }, "", "/session/new?memberful=taken&email_address=ada%40example.com&other=1#top");
+    render(<SignInPage workspace={{ ...withMemberful, memberfulCodes: true }} onSignedIn={vi.fn()} />, { wrapper: FlashProvider });
+    const alerts = screen.getAllByRole("alert");
+    expect(alerts).toHaveLength(1);
+    const alert = alerts[0]!;
+    expect(alert).toHaveTextContent(MEMBERFUL_SIGN_IN_PROBLEMS.taken);
+    expect(alert).toHaveAttribute("id", "sign-in-error");
+    expect(alert.closest("form")!.firstElementChild).toBe(alert);
+    expect(screen.getByLabelText("Email address")).toHaveValue("ada@example.com");
+    expect(screen.getByLabelText("Password")).toHaveFocus();
+    expect(`${location.pathname}${location.search}${location.hash}`).toBe("/session/new?other=1#top");
+    expect(history.state).toEqual({ kept: 1 });
+
+    // Switching back to Memberful clears the inline notice.
+    await user.click(screen.getByRole("button", { name: "Sign in with Memberful" }));
+    expect(screen.queryByRole("alert")).not.toBeInTheDocument();
   });
 
   it("says nothing of a connection, which only a page of the workspace says", () => {
@@ -514,8 +561,27 @@ describe("Sign in with single sign-on", () => {
   it("asks for a password at once when someone here has the provider's email address already", () => {
     history.replaceState(null, "", "/session/new?sso=taken");
     render(<SignInPage workspace={ssoOnly} onSignedIn={vi.fn()} />, { wrapper: FlashProvider });
-    expect(screen.getByRole("alert")).toHaveTextContent(SSO_SIGN_IN_PROBLEMS.taken);
+    const alert = screen.getByRole("alert");
+    expect(alert).toHaveTextContent(SSO_SIGN_IN_PROBLEMS.taken);
+    expect(alert).toHaveAttribute("id", "sign-in-error");
+    expect(alert.closest("form")!.firstElementChild).toBe(alert);
+    expect(screen.getByLabelText("Email address")).toHaveFocus();
     expect(screen.getByLabelText("Password")).toBeInTheDocument();
+  });
+
+  it("prefills the email address, focuses password, shows the notice inline, and strips sso and email_address on ?sso=taken", () => {
+    history.replaceState({ kept: 1 }, "", "/session/new?sso=taken&email_address=ada%40example.com&other=1#top");
+    render(<SignInPage workspace={ssoOnly} onSignedIn={vi.fn()} />, { wrapper: FlashProvider });
+    const alerts = screen.getAllByRole("alert");
+    expect(alerts).toHaveLength(1);
+    const alert = alerts[0]!;
+    expect(alert).toHaveTextContent(SSO_SIGN_IN_PROBLEMS.taken);
+    expect(alert).toHaveAttribute("id", "sign-in-error");
+    expect(alert.closest("form")!.firstElementChild).toBe(alert);
+    expect(screen.getByLabelText("Email address")).toHaveValue("ada@example.com");
+    expect(screen.getByLabelText("Password")).toHaveFocus();
+    expect(`${location.pathname}${location.search}${location.hash}`).toBe("/session/new?other=1#top");
+    expect(history.state).toEqual({ kept: 1 });
   });
 
   it("asks a member whose password checks out to connect their account at the provider", async () => {
@@ -721,8 +787,11 @@ describe("Sign in with a code Ember emails a Memberful member", () => {
     render(<SignInPage workspace={codes} onSignedIn={vi.fn()} />, { wrapper: FlashProvider });
     await ask(user);
     await user.type(codeField(), "12345678{Enter}");
-    expect(await screen.findByRole("alert")).toHaveTextContent(MEMBERFUL_SIGN_IN_PROBLEMS.taken);
-    expect(screen.getByLabelText("Password")).toBeInTheDocument();
+    const alert = await screen.findByRole("alert");
+    expect(alert).toHaveTextContent(MEMBERFUL_SIGN_IN_PROBLEMS.taken);
+    expect(alert).toHaveAttribute("id", "sign-in-error");
+    expect(alert.closest("form")!.firstElementChild).toBe(alert);
+    expect(screen.getByLabelText("Password")).toHaveFocus();
     expect(emailField()).toHaveValue("ada@example.com");
     expect(history.state).toMatchObject({ memberfulCodeAsked: null });
   });
@@ -893,5 +962,41 @@ describe("Reset a forgotten password with an emailed code", () => {
     expect(resetIt()).not.toBeInTheDocument();
     await userEvent.click(screen.getByRole("button", { name: "Sign in with a password" }));
     expect(resetIt()).toBeInTheDocument();
+  });
+
+  it.each([
+    ["Memberful is members only with emailed codes", { ...sendsEmail, signInWithMemberful: true, memberfulCodes: true, account: { ...workspace.account, memberfulJoin: true, memberfulSignIn: true } }],
+    ["single sign-on is the only way in", { ...sendsEmail, signInWithSso: "Acme", account: { ...workspace.account, ssoJoin: true, ssoSignIn: true } }],
+  ])("opens on the password form with ?way=password while %s, stripping way from the address", (_, restricted) => {
+    history.replaceState({ kept: 1 }, "", "/session/new?way=password&email_address=ada%40example.com#top");
+    render(<SignInPage workspace={restricted} onSignedIn={vi.fn()} />, { wrapper: FlashProvider });
+    expect(screen.getByLabelText("Email address")).toHaveValue("ada@example.com");
+    expect(screen.getByLabelText("Password")).toHaveFocus();
+    expect(`${location.pathname}${location.search}${location.hash}`).toBe("/session/new?email_address=ada%40example.com#top");
+    expect(history.state).toEqual({ kept: 1 });
+
+    cleanup();
+    history.replaceState({ kept: 2 }, "", "/session/new?way=password");
+    render(<SignInPage workspace={restricted} onSignedIn={vi.fn()} />, { wrapper: FlashProvider });
+    expect(screen.getByLabelText("Email address")).toHaveValue("");
+    expect(screen.getByLabelText("Email address")).toHaveFocus();
+    expect(screen.getByLabelText("Password")).toBeInTheDocument();
+    expect(location.search).toBe("");
+    expect(history.state).toEqual({ kept: 2 });
+
+    cleanup();
+    history.replaceState(null, "", "/session/new?way=other");
+    render(<SignInPage workspace={restricted} onSignedIn={vi.fn()} />, { wrapper: FlashProvider });
+    expect(screen.queryByLabelText("Password")).not.toBeInTheDocument();
+    expect(location.search).toBe("");
+  });
+
+  it("keeps asking for an emailed Memberful code over ?way=password while one was already asked for", () => {
+    const membersOnlyCodes = { ...sendsEmail, signInWithMemberful: true, memberfulCodes: true, account: { ...workspace.account, memberfulJoin: true, memberfulSignIn: true } };
+    history.replaceState({ memberfulCodeAsked: "ada@example.com" }, "", "/session/new?way=password");
+    render(<SignInPage workspace={membersOnlyCodes} onSignedIn={vi.fn()} />, { wrapper: FlashProvider });
+    expect(screen.getByRole("heading", { name: "Check your email" })).toBeInTheDocument();
+    expect(location.search).toBe("");
+    expect(history.state).toMatchObject({ memberfulCodeAsked: "ada@example.com" });
   });
 });

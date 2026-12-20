@@ -8,7 +8,7 @@ import {
   PASSWORD_RESET_CODE_MINUTES,
   PASSWORD_RESET_DONE,
   PASSWORD_RESET_SIGN_IN,
-  withEmailAddress,
+  signInWithPasswordPath,
 } from "@ember/protocol";
 import { AuthAlternative } from "@/components/auth-alternative";
 import { AUTH_FORM, AuthCard, AuthHeading, AuthPage, Problem, type SignedOutWorkspace } from "@/components/auth-page";
@@ -27,7 +27,6 @@ import { cn } from "@/lib/utils";
 // signs them in. Asking waits for Turnstile's check while Ember has a widget's keys, as asking for a
 // link to join does, and nothing the page says tells who has an account.
 
-const SIGN_IN_PATH = "/session/new";
 const NO_CONNECTION = "Couldn't reach Ember. Check your connection and try again.";
 const CODE_UNSENT = "Ember couldn't email you a code just now. Please try again.";
 const RESET_FAILED = "Ember couldn't reset your password just now. Please try again.";
@@ -81,7 +80,7 @@ export function PasswordResetPage({ workspace }: { workspace: SignedOutWorkspace
           <AuthHeading title="Reset your password" logo={workspace.account.logo}>
             {CANT_EMAIL_CODES}
           </AuthHeading>
-          <AuthAlternative question="Remembered it?" action="Sign in" href={withEmailAddress(SIGN_IN_PATH, emailAddress)} />
+          <AuthAlternative question="Remembered it?" action="Sign in" href={signInWithPasswordPath(emailAddress)} />
         </AuthCard>
       </AuthPage>
     );
@@ -167,7 +166,7 @@ function CodeRequest({ workspace, emailAddress, onChange, onAsked }: CodeRequest
           {siteKey !== null && <TurnstileCheck key={tries} siteKey={siteKey} onToken={setTurnstileToken} onUnavailable={() => setProblem(TURNSTILE_UNAVAILABLE)} />}
           <SubmitButton disabled={busy || (siteKey !== null && turnstileToken === null)}>Email me a code</SubmitButton>
         </form>
-        <AuthAlternative question="Remembered it?" action="Sign in" href={withEmailAddress(SIGN_IN_PATH, emailAddress)} />
+        <AuthAlternative question="Remembered it?" action="Sign in" href={signInWithPasswordPath(emailAddress)} />
       </AuthCard>
     </AuthPage>
   );
@@ -205,7 +204,7 @@ function NewPassword({ workspace, emailAddress, onAskAgain }: NewPasswordProps) 
       const done = await resetPasswordWithCode({ emailAddress, code: codeInput.current?.value ?? "", password: passwordInput.current?.value ?? "" });
       // A new page, as signing in afresh is, keeping nothing of the session this browser may have had.
       if (done.user) loadPage(takeReturnPath() ?? "/", { kind: "notice", text: PASSWORD_RESET_DONE });
-      else loadPage(withEmailAddress(SIGN_IN_PATH, done.emailAddress ?? emailAddress), { kind: "notice", text: PASSWORD_RESET_SIGN_IN });
+      else loadPage(signInWithPasswordPath(done.emailAddress ?? emailAddress), { kind: "notice", text: PASSWORD_RESET_SIGN_IN });
     } catch (error) {
       setBusy(false);
       if (!(error instanceof ApiError)) return setProblem(NO_CONNECTION);
@@ -271,7 +270,7 @@ function NewPassword({ workspace, emailAddress, onAskAgain }: NewPasswordProps) 
           <SubmitButton disabled={busy}>Reset password</SubmitButton>
         </form>
         <AuthAlternative question="Didn't get it?" action="Send another code" onClick={onAskAgain} disabled={busy} />
-        <AuthAlternative question="Remembered it?" action="Sign in" href={withEmailAddress(SIGN_IN_PATH, emailAddress)} />
+        <AuthAlternative question="Remembered it?" action="Sign in" href={signInWithPasswordPath(emailAddress)} />
       </AuthCard>
     </AuthPage>
   );

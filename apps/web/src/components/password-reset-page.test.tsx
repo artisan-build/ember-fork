@@ -102,7 +102,7 @@ describe("Reset a forgotten password with an emailed code", () => {
     expect(screen.getByText("Enter your email address, and Ember will email you a code to choose a new password with.")).toBeInTheDocument();
     expect(emailField()).toHaveFocus();
     expect(emailField()).toHaveAttribute("autocomplete", "username");
-    expect(screen.getByRole("link", { name: "Sign in" })).toHaveAttribute("href", "/session/new");
+    expect(screen.getByRole("link", { name: "Sign in" })).toHaveAttribute("href", "/session/new?way=password");
 
     await ask();
     expect(fetch).toHaveBeenCalledExactlyOnceWith("/api/password_resets", expect.objectContaining({ method: "POST", body: JSON.stringify({ emailAddress: "ada@example.com" }) }));
@@ -121,7 +121,7 @@ describe("Reset a forgotten password with an emailed code", () => {
     // So that a password manager saves the new password for the address.
     expect(document.querySelector("input[autocomplete='username']")).toHaveValue("ada@example.com");
     expect(screen.getByRole("button", { name: "Reset password" })).toBeEnabled();
-    expect(screen.getByRole("link", { name: "Sign in" })).toHaveAttribute("href", "/session/new?email_address=ada%40example.com");
+    expect(screen.getByRole("link", { name: "Sign in" })).toHaveAttribute("href", "/session/new?way=password&email_address=ada%40example.com");
 
     // Password visibility toggle keeps the input uncontrolled (no value attribute for custom CSS).
     await userEvent.type(passwordField(), "difference engine");
@@ -183,7 +183,7 @@ describe("Reset a forgotten password with an emailed code", () => {
     expect(emailField()).toHaveValue("ada@example.com");
     expect(emailField()).toHaveAttribute("autocapitalize", "none");
     expect(emailField()).toHaveAttribute("spellcheck", "false");
-    expect(screen.getByRole("link", { name: "Sign in" })).toHaveAttribute("href", "/session/new?email_address=ada%40example.com");
+    expect(screen.getByRole("link", { name: "Sign in" })).toHaveAttribute("href", "/session/new?way=password&email_address=ada%40example.com");
   });
 
   it("waits for Turnstile's check while Ember has a widget's keys, sending its token, and draws it afresh to ask again", async () => {
@@ -237,7 +237,7 @@ describe("Reset a forgotten password with an emailed code", () => {
     expect(screen.getByRole("heading", { level: 1, name: "Reset your password" })).toBeInTheDocument();
     expect(screen.getByText(CANT_EMAIL_CODES)).toBeInTheDocument();
     expect(screen.queryByRole("textbox")).not.toBeInTheDocument();
-    expect(screen.getByRole("link", { name: "Sign in" })).toHaveAttribute("href", "/session/new?email_address=ada%40example.com");
+    expect(screen.getByRole("link", { name: "Sign in" })).toHaveAttribute("href", "/session/new?way=password&email_address=ada%40example.com");
   });
 
   it("resets the password with the code, then loads the page this tab was sent to sign in from, signed in, saying so", async () => {
@@ -269,7 +269,9 @@ describe("Reset a forgotten password with an emailed code", () => {
     open();
     await ask("Ada@Example.com");
     await reset();
-    await waitFor(() => expect(loadPage).toHaveBeenCalledExactlyOnceWith("/session/new?email_address=ada%40example.com", { kind: "notice", text: PASSWORD_RESET_SIGN_IN }));
+    await waitFor(() =>
+      expect(loadPage).toHaveBeenCalledExactlyOnceWith("/session/new?way=password&email_address=ada%40example.com", { kind: "notice", text: PASSWORD_RESET_SIGN_IN }),
+    );
   });
 
   it("says at the top of the form why a code or password is refused, keeping what was typed, in the field it's about", async () => {

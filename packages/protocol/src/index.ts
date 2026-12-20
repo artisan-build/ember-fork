@@ -157,10 +157,13 @@ export {
   NEW_DIRECT_PATH,
   pageAfterWelcome,
   PASSWORD_RESET_PATH,
+  PASSWORD_SIGN_IN_WAY,
   PROFILE_PATH,
   PUSH_SUBSCRIPTIONS_PATH,
   SEARCHES_PATH,
+  SIGN_IN_WAY_PARAM,
   signInReturnPathIn,
+  signInWithPasswordPath,
   SIGN_UP_PATH,
   threadPath,
   THREADS_PATH,
@@ -1816,10 +1819,11 @@ export const MEMBERFUL_SIGN_IN_PROBLEMS = {
   /**
    * Someone here has the Memberful account's email address already, which matches accounts only where a
    * code Ember emailed proved it the member's, and someone other than an administrator proved it theirs
-   * here too, by joining with a link emailed to it. Anyone else connects theirs themselves, as signing in
-   * with that password does while Memberful is members only.
+   * here too, by joining with a link emailed to it or resetting their password with a code emailed to it.
+   * Anyone else connects theirs themselves, as signing in with that password does while Memberful is
+   * members only.
    */
-  taken: "Someone here has your Memberful email address already. If that's you, sign in with your password.",
+  taken: "Someone here has your Memberful email address already. If that's you, sign in with your password to connect Memberful.",
   /** The Memberful account is connected to someone else here already. */
   claimed: "That Memberful account is connected to someone else here.",
   /** Your account is connected to another account at the Memberful site already. */

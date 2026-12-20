@@ -35,7 +35,7 @@ schema is in `apps/worker/search-migrations/`, which only the index applies, lis
 So far rooms keep `messages`, `boosts`, `revocations`, `room_events`, `unindexed_messages`,
 `message_deletions`, `blobs`, `waiting_calls`, `scheduled_messages` and `join_lines`, the Workspace keeps `accounts`, `users`, `sessions`, `session_addresses`, `identities`,
 `pending_identities`, `membership_checks`, `membership_catch_ups`, `push_subscriptions`, `webhooks`,
-`bans`, `email_links`, `email_link_requests`, `password_resets`, `memberful_codes`, `memberful_connection_codes`, `searches`, `recent_searches`, `rooms`, `sections`,
+`bans`, `email_links`, `email_link_requests`, `email_request_buckets`, `password_resets`, `memberful_codes`, `memberful_connection_codes`, `searches`, `recent_searches`, `rooms`, `sections`,
 `memberships`, `favorites`, `blocks`, `reports`, `pending_revocations`, `pending_purges`, `pending_reindexes`, `pending_readers`, `pending_join_lines`,
 `deleted_rooms`, `apps`, `app_sign_ins`, `own_app_sign_ins`, `agent_tools`, `outside_clients`, `outside_connections` and `outside_spent_tokens`, and the search index keeps `search_messages`, `search_mentions`, `search_rooms`, `search_keys`, `search_readers`, `search_rekeys` and the
 FTS5 table `search_index`. A room's id also
@@ -859,11 +859,14 @@ Objects, D1 or speed call for something else.
   of both kinds, in one statement. Saving one deletes, in its batch, those that have expired, which
   nobody joined with, through an index on `(kind, expires_at)` (workspace migration 0042), while
   expired invitations stay for administrators to send again. How often each address was asked for in
-  the last hour is a row in `email_link_requests` (the same migration), by its lowercase: asking
-  counts it in one batch with deleting the counts whose hour is over, through the index on
-  `counted_since`, so the table holds only the last hour's addresses. An ask past the limit, or an
-  email the provider refuses, is taken off the count it was added to, so that it counts the emails
-  sent or being sent. The codes that reset a forgotten password count there too, queued per address
+  the last hour is a row in `email_request_buckets` (workspace migration 0101, replacing
+  `email_link_requests`, kept for rollback compatibility), by kind (`join`, `password_reset`,
+  `memberful_code`, or `memberful_connection_code`) and lowercase address, so exhausting one kind
+  never blocks another: asking counts it in one batch with deleting the counts whose hour is over,
+  through the index on `counted_since`, so the table holds only the last hour's addresses. An ask
+  past the limit, or an email the provider refuses, is taken off the count it was added to, so that
+  it counts the emails sent or being sent, and spending an emailed code forgives a slot in its
+  bucket. The codes that reset a forgotten password count under `password_reset`, queued per address
   like the Workspace's other emails, and each is a row in `password_resets` (workspace migration
   0043), one a person, by the HMAC of the code, with the canonical address it was sent to, the
   password digest the person had then, and an expiry stamped once the email provider accepts the
@@ -871,18 +874,19 @@ Objects, D1 or speed call for something else.
   statements (exact address, or unambiguous lowercase match) that counts the try only while the
   address, the password and the expiry still match and it has tries left. Using it reads it with the
   same exact-or-unambiguous-lowercase lookup and the digest, one at a time with the Workspace's
-  other changes that end sessions, then spends it in the batch that resets the password, which
-  deletes the person's as the recovery script's reset, a profile password change, deactivation and
-  banning do, so two at once spend it once and a password that can't be saved leaves it working.
+  other changes that end sessions, then spends it in the batch that resets the password, marks
+  `users.email_verified_at`, forgives its `password_reset` slot, and deletes the person's code as
+  the recovery script's reset, a profile password change, deactivation and banning do, so two at
+  once spend it once and a password that can't be saved leaves it working.
   Their subqueries find the person through the unique index on `users.email_address` and the
   expression index on `lower(users.email_address)` (workspace migration 0041), and saving one
   deletes those that have expired, through the index on `expires_at`. Asking for a code looks for
   the account (including passwordless accounts linked to a usable Memberful or single sign-on
   provider), and trying one counts the try, in a batch that first counts a time nobody was asked
-  for in `email_link_requests`, under a name no address is counted under, and deletes it: a Durable
+  for in `email_request_buckets`, under a kind and name no address is counted under, and deletes it: a Durable
   Object keeps an answer back until what it wrote is stored for good, so writing only for an
   address with an account, or a code, would answer later for it. The codes Ember emails Memberful's
-  members to sign in with on its own sign-in page count there too, and each is a row in
+  members to sign in with on its own sign-in page count under `memberful_code`, and each is a row in
   `memberful_codes` (workspace migration 0090), one an address, by its lowercase, with the HMAC of
   the code and the Memberful site whose member has the address, which Ember emails only once that
   site's admin API finds them, so that another site's keys end it. Trying one is the same
