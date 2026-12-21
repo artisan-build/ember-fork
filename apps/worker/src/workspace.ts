@@ -161,7 +161,7 @@ import {
   type EmailBranding,
 } from "./emails";
 import { guestSignIn, type Env } from "./env";
-import { pictureObjects, type StoredPicture } from "./files/pictures";
+import { newAvatarKey, pictureObjects, storePicture, type StoredPicture } from "./files/pictures";
 import type { RelayKey } from "./hangs/relay";
 import type { HangApp, RoomHangs, SfuApp } from "./hangs/sfu";
 import { alphanumeric, sortableId } from "./ids";
@@ -180,7 +180,7 @@ import {
   type MemberfulMember,
   type MemberfulSetup,
 } from "./memberful-api";
-import { discover, refreshTokens } from "./oidc";
+import { discover, refreshTokens, type Claims } from "./oidc";
 import { Presence } from "./presence";
 import { sendPushes } from "./push/delivery";
 import { webPush } from "./push/keys";
@@ -202,6 +202,7 @@ import type { PickedTool, SetAsidePick } from "./apps/tools";
 import { seal, unseal } from "./sealed";
 import { isToken } from "./secrets";
 import { SessionCache } from "./session-cache";
+import { pictureAt, ssoProfileOf } from "./sso-profile";
 import { claimsOf, isAllowed, sameSignInRules, ssoProviderOf, ssoSettingsOf, toldAlike, type MemberElsewhere, type SsoProvider } from "./sso-provider";
 import { CLOSE_REASONS, closeTooLarge, isTooLarge, MAX_WORKSPACE_FRAME_SIZE, RESERVED_CLOSE_CODES } from "./sockets";
 import type { Transfer } from "./transfers";
@@ -247,6 +248,7 @@ import {
   type SavedRoomChange,
   type SavedSso,
   type SignInKept,
+  type SsoAvatar,
   type SignInClient,
   type StoredAgent,
   type StoredApp,
@@ -6164,8 +6166,8 @@ export class Workspace extends DurableObject<Env> {
    * Someone as the people directory lists them, with their avatar's address, and nothing else known of
    * them, such as their email address, whatever `person` brings.
    */
-  private async directoryUser({ id, name, username, bio, website, role, status, updatedAt, avatarInvertDark, agent, keptFor, pausedUntil }: DirectoryEntry): Promise<DirectoryUser> {
-    return (await directoryOf([{ id, name, username, bio, website, role, status, updatedAt, avatarInvertDark, agent, keptFor, pausedUntil }], this.env.SESSION_SECRET))[0]!;
+  private async directoryUser({ id, name, username, bio, website, role, status, updatedAt, avatarInvertDark, agent, keptFor, pausedUntil, pro }: DirectoryEntry): Promise<DirectoryUser> {
+    return (await directoryOf([{ id, name, username, bio, website, role, status, updatedAt, avatarInvertDark, agent, keptFor, pausedUntil, pro }], this.env.SESSION_SECRET))[0]!;
   }
 
   /** The profile of the person `credentials` signs in, or null without a valid session. */
@@ -6363,7 +6365,7 @@ export class Workspace extends DurableObject<Env> {
         if (tooSoon) return tooSoon;
         const updatedAt = new Date(now).toISOString();
         const previous = person.avatar?.key ?? null;
-        await this.store.changeAvatar(user.id, avatar, previous, updatedAt, now);
+        await this.store.changeOwnAvatar(user.id, avatar, previous, updatedAt, now);
         if (previous) await this.wakeAt(now);
         const changed = { ...person, avatar, updatedAt };
         this.broadcast({ type: "user.updated", user: await this.directoryUser(changed) });
@@ -7074,21 +7076,63 @@ export class Workspace extends DurableObject<Env> {
         // restores them.
         // A card that asks about groups otherwise by then may need the userinfo endpoint's word, which
         // the card as it was asked didn't wait for (`toldAlike`): the provider is asked again soon, by it.
-        await this.closingSockets(async () => {
+        const refreshed = await this.closingSockets(async () => {
           const setUp = await this.ssoProvider();
           const current = setUp?.issuer === provider.issuer && setUp.clientId === provider.clientId ? setUp : null;
           const halfTold = current !== null && !toldAlike(provider, current);
           const dueAt = Date.now() + (halfTold ? SSO_RETRY_MS : SSO_CHECK_MS);
           const settled = await this.store.settleRefresh(provider.issuer, subject, sealedToken, { sealedToken: given, dueAt });
-          if (!settled || current === null || halfTold) return;
+          if (!settled || current === null || halfTold) return false;
           // A refreshed ID token says the groups as signing in's did, so one without them puts its person in
           // none, but a refresh without one has only the userinfo endpoint's word, which may leave them out,
           // as Entra's always does, and then says nothing of them.
           const saysGroups = current.allowedGroups.length === 0 || answer.idToken !== null || claims[current.groupsClaim] !== undefined;
           if (saysGroups) await this.applyMemberships(provider.issuer, "sso", new Map([[subject, isAllowed(current, claims)]]), readAt);
+          return true;
         });
+        // The groups claim's word on the Pro badge, as on who's let in, is the ID token's, or the userinfo endpoint's when it lists them.
+        if (refreshed) await this.keepSsoProfile(provider.issuer, claims, answer.idToken !== null || claims[provider.groupsClaim] !== undefined);
       }
     }
+  }
+
+  /**
+   * Goes by what the provider at `issuer` says of whoever `claims` describe besides who they are, as a
+   * sign-in or a refresh has it (sso-profile.ts): marks them with the Pro badge, or takes it away, unless
+   * `saysGroups` is false, when the claims say nothing of their groups, and makes their avatar from
+   * their picture, while their avatar is the provider's, or they have none and never chose one. A
+   * picture at the address their avatar was made from already isn't fetched again.
+   */
+  async keepSsoProfile(issuer: string, claims: Claims, saysGroups = true): Promise<void> {
+    const provider = await this.ssoProvider();
+    const userId = provider?.issuer === issuer && typeof claims.sub === "string" ? await this.store.linkedUserId(issuer, claims.sub) : null;
+    if (!provider || !userId) return;
+    const { pro, picture } = ssoProfileOf(this.env, provider, claims);
+    if (saysGroups && (await this.store.changeSsoPro(userId, pro))) await this.publishPerson(userId);
+    const files = this.env.FILES;
+    const takesPicture = (avatar: SsoAvatar | null) => avatar !== null && (avatar.source === "sso" || (avatar.source === null && avatar.avatarKey === null));
+    const before = await this.store.ssoAvatarOf(userId);
+    if (!files || picture === null || !takesPicture(before) || before!.picture === picture) return;
+    const upload = await pictureAt(this.env, picture);
+    if (!upload) return;
+    const key = newAvatarKey();
+    await this.reservePicture(key);
+    const avatar = await storePicture(files, key, upload);
+    // As changing an avatar does, so its address changes, unless they chose one of their own meanwhile,
+    // when R2 deletes this one once its reservation runs out.
+    const taken = await this.inALaterSecond(() =>
+      this.oneAtATime(async () => {
+        const latest = await this.store.ssoAvatarOf(userId);
+        if (!takesPicture(latest)) return false;
+        const now = Date.now();
+        const tooSoon = tooSoonAfter(latest!.updatedAt, now);
+        if (tooSoon) return tooSoon;
+        await this.store.takeSsoAvatar(userId, avatar, latest!.avatarKey, picture, new Date(now).toISOString(), now);
+        if (latest!.avatarKey) await this.wakeAt(now);
+        return true;
+      }),
+    );
+    if (taken) await this.publishPerson(userId);
   }
 
   /**

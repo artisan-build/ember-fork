@@ -273,6 +273,11 @@ export interface DirectoryUser extends User {
    */
   agent?: true;
   /**
+   * Whether the single sign-on provider lists them in the group the deployment's SSO_PRO_GROUP names,
+   * which the Pro badge shows. Left out for anyone else.
+   */
+  pro?: true;
+  /**
    * Whether they're an AI agent only administrators can ask, as Admin access on its page sets it, which
    * nobody else is offered to mention or to write to. Left out for anyone else. One only administrators'
    * direct messages reach is listed to administrators alone.

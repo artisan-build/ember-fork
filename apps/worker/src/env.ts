@@ -108,6 +108,11 @@ export interface Env {
   /** That app's client secret, which never leaves the Worker and the Workspace. */
   SSO_CLIENT_SECRET?: string;
   /**
+   * A group at the single sign-on provider, such as scalpels-pro, whose people the Pro badge marks, as
+   * its groups claim lists them at each sign-in and hourly refresh (sso-profile.ts). Unset, nobody has it.
+   */
+  SSO_PRO_GROUP?: string;
+  /**
    * The site key of a Cloudflare Turnstile widget, whose check the open sign-up form shows, and the forms
    * that ask Ember to email a link to join or a code to reset a password or sign in, to check that
    * whoever fills them in is a person (turnstile.ts). With the secret key below, it takes the place of the keys an

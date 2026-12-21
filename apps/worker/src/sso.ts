@@ -200,6 +200,7 @@ async function signedInWithSso(request: Request, env: Env): Promise<Response> {
     connecting === null
       ? await workspace(env).signInElsewhere("sso", provider.issuer, member, begunAt, digest, clientOf(request, env), keeping)
       : await workspace(env).connectElsewhere("sso", provider.issuer, member, begunAt, connecting, staying ? null : digest, clientOf(request, env), keeping);
+  if (user === "connected" || user === "joined" || typeof user === "object") await workspace(env).keepSsoProfile(provider.issuer, claims);
   if (user === "connected") return backTo(request, kept.returnPath, SSO_CONNECTED);
   // Someone new chooses how people here see them first, as with Memberful.
   if (user === "joined") return redirect(new URL(welcomePath(kept.returnPath), request.url).href, sessionCookie(request, token));

@@ -1,5 +1,7 @@
 import {
   ASSISTANT_ID,
+  AVATAR_PATH,
+  type DirectoryUser,
   MEMBERFUL_CALLBACK_PATH,
   MEMBERFUL_CONNECTIONS_PATH,
   memberfulSignInPath,
@@ -43,7 +45,8 @@ import { afterEach, beforeAll, beforeEach, describe, expect, it, vi, type MockIn
 import { toBase64url } from "../src/encoding";
 import { forgetProviders } from "../src/oidc";
 import { SSO_GIVE_UP_MS, type Workspace } from "../src/workspace";
-import { api, apiWith, connect, cookieOf, freshDeploy, origin, shown, withWorkspaceEnv, workspaceSql, workspaceStub, type Session } from "./support";
+import { storedPng } from "./png-files";
+import { api, apiWith, connect, cookieOf, freshDeploy, origin, recordedImage, shown, withWorkspaceEnv, workspaceSql, workspaceStub, type Session } from "./support";
 
 // Single sign-on against a fake OpenID Connect provider, which signs its tokens with keys made for the
 // suite, as Zitadel, Keycloak or any other provider would.
@@ -826,6 +829,92 @@ describe("SSO only", () => {
     expect(await runDurableObjectAlarm(workspaceStub())).toBe(true);
     const refreshes = tokenRequests().map(({ body }) => new URLSearchParams(body)).filter((form) => form.get("grant_type") === "refresh_token");
     expect(refreshes.map((form) => form.get("refresh_token"))).toEqual([latest]);
+  });
+});
+
+describe("What the provider says besides who someone is (sso-profile.ts)", () => {
+  const PRO_GROUP = "scalpels-pro";
+  const pictureAddress = (version: string) => `https://photos.example.com/pros/katherine/photo?v=${version}`;
+  /** The pictures the provider's people have, by their addresses, each a WebP within 512×512 that's its own variant. */
+  const pictures = new Map([
+    [pictureAddress("1"), recordedImage("earth-avatar.webp")],
+    [pictureAddress("2"), recordedImage("moon-avatar.webp")],
+  ]);
+
+  /** Serves `pictures` beside the provider, counting each fetch of one. */
+  function servePictures(): string[] {
+    const fetched: string[] = [];
+    const providers = vi.mocked(fetch).getMockImplementation()!;
+    vi.mocked(fetch).mockImplementation(async (input, init) => {
+      const url = new Request(input, init).url;
+      const picture = pictures.get(url);
+      if (!picture) return providers(input, init);
+      fetched.push(url);
+      return new Response(picture, { headers: { "Content-Type": "image/webp" } });
+    });
+    return fetched;
+  }
+
+  async function listed(viewer: Session, id: UserId): Promise<DirectoryUser> {
+    const { users } = (await (await api("/api/users", { headers: as(viewer) })).json()) as Directory;
+    return users.find((user) => user.id === id)!;
+  }
+
+  /** The bytes of `id`'s avatar, as `viewer`'s browser gets it. */
+  const avatarBytes = async (viewer: Session, id: UserId) => new Uint8Array(await (await api((await listed(viewer, id)).avatarUrl, { headers: as(viewer) })).arrayBuffer());
+
+  /** Asks the provider again about every account, as each hour does. */
+  async function refreshAll(): Promise<void> {
+    await refreshesDue();
+    expect(await runDurableObjectAlarm(workspaceStub())).toBe(true);
+  }
+
+  it("mark the people in the pro group with the Pro badge, as the provider's groups say at each sign-in and hourly refresh", async () => {
+    await withWorkspaceEnv({ SSO_PRO_GROUP: PRO_GROUP }, async () => {
+      const administrator = await setUpWithSso();
+      const pro = await ssoSession({ ...katherine, groups: ["staff", PRO_GROUP] });
+      const member = await ssoSession(dorothy);
+      expect((await listed(administrator, pro.user.id)).pro).toBe(true);
+      expect((await listed(administrator, member.user.id)).pro).toBeUndefined();
+
+      provider.people.set(katherine.sub, { ...katherine, groups: ["staff"] });
+      provider.people.set(dorothy.sub, { ...dorothy, groups: ["visitors", PRO_GROUP] });
+      await refreshAll();
+      expect((await listed(administrator, pro.user.id)).pro).toBeUndefined();
+      expect((await listed(administrator, member.user.id)).pro).toBe(true);
+    });
+  });
+
+  it("make someone's avatar from their picture and follow it as it changes, until they choose one of their own", async () => {
+    const fetched = servePictures();
+    const administrator = await setUpWithSso();
+    const person = await ssoSession({ ...katherine, picture: pictureAddress("1") });
+    expect(await avatarBytes(administrator, person.user.id)).toEqual(pictures.get(pictureAddress("1")));
+
+    // Signing in again with the same picture fetches nothing, and a new one replaces it.
+    await ssoSession({ ...katherine, picture: pictureAddress("1") });
+    expect(fetched).toEqual([pictureAddress("1")]);
+    provider.people.set(katherine.sub, { ...katherine, picture: pictureAddress("2") });
+    await refreshAll();
+    expect(await avatarBytes(administrator, person.user.id)).toEqual(pictures.get(pictureAddress("2")));
+
+    // Once they upload their own, no picture of the provider's replaces it.
+    const own = storedPng(64, 64);
+    const form = new FormData();
+    form.append("avatar", new File([own], "own.png", { type: "image/png" }));
+    form.append("variant", new File([own], "blob", { type: "image/png" }));
+    const request = new Request(origin, { method: "POST", body: form });
+    const body = await request.arrayBuffer();
+    const uploaded = await api(AVATAR_PATH, {
+      method: "PUT",
+      headers: { ...as(person), "Content-Type": request.headers.get("Content-Type")!, "Content-Length": String(body.byteLength) },
+      body,
+    });
+    expect(uploaded.status, await uploaded.clone().text()).toBe(200);
+    await ssoSession({ ...katherine, picture: pictureAddress("1") });
+    provider.people.set(katherine.sub, { ...katherine, picture: pictureAddress("2") });
+    await refreshAll();
+    expect(await avatarBytes(administrator, person.user.id)).toEqual(own);
   });
 });
 
