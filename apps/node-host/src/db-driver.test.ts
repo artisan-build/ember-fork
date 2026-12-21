@@ -394,7 +394,9 @@ describe("readMigrationsFromDir & readMigrationsFromDirSync", () => {
       const prefixMatch = /^(\d{4})_.+\.sql$/.exec(migration.name);
       expect(prefixMatch, `4-digit prefix on ${migration.name}`).not.toBeNull();
       const prefix = Number(prefixMatch![1]);
-      expect(prefix).toBeGreaterThan(prevMainPrefix);
+      // Scalpels' fork: its 0101_sso_profile.sql shares 0101 with upstream's, and production recorded it
+      // by that name, so numbers may repeat here; migrations apply by their whole names, in this order.
+      expect(prefix).toBeGreaterThanOrEqual(prevMainPrefix);
       prevMainPrefix = prefix;
       expect(migration.queries.length, `non-empty SQL in ${migration.name}`).toBeGreaterThanOrEqual(1);
     }
