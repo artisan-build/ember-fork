@@ -2,7 +2,7 @@
   "$schema": "node_modules/wrangler/config-schema.json",
   // Kept at the root, beside the workspace, so Deploy to Cloudflare finds it: the button renames the
   // Worker and the bucket here for each deployer.
-  "name": "ember",
+  "name": "scalpels-community",
   "main": "apps/worker/src/index.ts",
   "compatibility_date": "2026-10-01",
   // Link previews fetch pages people name: this sends those fetches out over the public Internet even
@@ -66,7 +66,7 @@
 
   // The files people upload to rooms. Deploying binds the account's bucket of this name, and creates
   // it if there's none and the deploy's token may. `wrangler dev` keeps them on this machine.
-  "r2_buckets": [{ "binding": "FILES", "bucket_name": "ember" }],
+  "r2_buckets": [{ "binding": "FILES", "bucket_name": "scalpels-community" }],
 
   // Cloudflare Images, which makes the preview of a picture whose uploader sent none, as a bot or a
   // browser that couldn't read it doesn't (apps/worker/src/files/previews.ts). There's nothing to make
@@ -82,7 +82,9 @@
   "vars": {
     // "do-sqlite" keeps each room's messages in its Durable Object's SQLite storage.
     // "d1" writes them to the shared D1 database below instead.
-    "STORAGE_BACKEND": "do-sqlite"
+    "STORAGE_BACKEND": "do-sqlite",
+    // Scalpels' fork: approved pros, whom the Pro badge marks (apps/worker/src/sso-profile.ts).
+    "SSO_PRO_GROUP": "scalpels-pro"
   },
 
   // The D1 database messages go to when STORAGE_BACKEND is "d1" (docs/self-hosting.md#storage-durable-object-sqlite-or-d1).
