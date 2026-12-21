@@ -225,6 +225,7 @@ import {
   type DeletedAccount,
   type DirectoryEntry,
   type Disconnection,
+  type EmailRequestKind,
   type InvitationPush,
   type JoinableAccount,
   type LinkedAccount,
@@ -1320,11 +1321,11 @@ export class Workspace extends DurableObject<Env> {
   /**
    * The emails on their way to each address (links to join with, password reset codes and notices,
    * Memberful codes, and password-changed security alerts), by the address as storage compares it
-   * (`asStored`): how many, and the last of them, which the next one for that address waits for, so
+   * (`asStored`): how many of each kind, and the last of them, which the next one for that address waits for, so
    * that an address's emails are sent, and what they hold kept, in order, while another address's never
    * wait for them (see `emailInTurn`). An address is forgotten once its last email has gone.
    */
-  private readonly emailsOnTheirWay = new Map<string, { asked: number; last: Promise<unknown> }>();
+  private readonly emailsOnTheirWay = new Map<string, { asked: Map<EmailRequestKind, number>; last: Promise<unknown> }>();
   /** Queued or in-flight password reset emails by user id, cancelled when their password, email, or status changes. */
   private readonly pendingPasswordResets = new Map<UserId, Set<{ cancelled: boolean }>>();
   /** The query that finds a member by email address at the Memberful site, with the site and API key it was found with (`memberfulMemberWith`). */
@@ -3017,28 +3018,31 @@ export class Workspace extends DurableObject<Env> {
    * is dropped, so that asks for an address the provider is slow with, or refuses, can't pile up.
    */
   emailJoinLink(emailAddress: string, domain: string, link: NewEmailLink, origin: string): void {
-    this.emailInTurn(emailAddress, () => this.sendJoinLink(emailAddress, domain, link, origin), "Could not email a link to join");
+    this.emailInTurn(emailAddress, "join", () => this.sendJoinLink(emailAddress, domain, link, origin), "Could not email a link to join");
   }
 
   /**
    * Has `send` email `emailAddress`, in turn with the other emails on their way to the address, and
    * without waiting for another address's, as none did when each ask waited for its own, logging
-   * `failure` with whatever goes wrong. When `bounded` (default), no more are on their way to an
-   * address at once than it's emailed in an hour, since no more of them could be sent: one past that
-   * is dropped, so that asks for an address the provider is slow with, or refuses, can't pile up.
-   * Security alerts pass `bounded = false` so they are never dropped behind pending code requests.
+   * `failure` with whatever goes wrong. Bound each kind separately so pending sign-in codes can't
+   * crowd out a password reset at the same address. Security alerts have no limit.
    */
-  private emailInTurn(emailAddress: string, send: () => Promise<void>, failure: string, bounded = true): boolean {
+  private emailInTurn(emailAddress: string, kind: EmailRequestKind | "alert", send: () => Promise<void>, failure: string): boolean {
     const address = asStored(emailAddress);
-    const line = this.emailsOnTheirWay.get(address) ?? { asked: 0, last: Promise.resolve() };
-    if (bounded && line.asked >= EMAILS_PER_ADDRESS) return false;
-    line.asked++;
-    line.last = line.last
+    const line = this.emailsOnTheirWay.get(address) ?? { asked: new Map<EmailRequestKind, number>(), last: Promise.resolve() };
+    if (kind !== "alert") {
+      const pending = line.asked.get(kind) ?? 0;
+      if (pending >= EMAILS_PER_ADDRESS) return false;
+      line.asked.set(kind, pending + 1);
+    }
+    const delivery = line.last
       .then(send)
       .catch((error: unknown) => console.error(failure, error))
       .finally(() => {
-        if (--line.asked === 0) this.emailsOnTheirWay.delete(address);
+        if (kind !== "alert") line.asked.set(kind, line.asked.get(kind)! - 1);
+        if (line.last === delivery) this.emailsOnTheirWay.delete(address);
       });
+    line.last = delivery;
     this.emailsOnTheirWay.set(address, line);
     this.ctx.waitUntil(line.last);
     return true;
@@ -3061,10 +3065,10 @@ export class Workspace extends DurableObject<Env> {
     const asked = await this.oneAtATime(async () => {
       const current = await this.joinableAccount();
       if (current === null || !letsInEmailDomain(current, domain)) return "off";
-      const { count, countedSince } = await this.store.countEmailRequest(emailAddress, new Date(now).toISOString(), new Date(now - EMAIL_ASK_WINDOW_MS).toISOString());
+      const { count, countedSince } = await this.store.countEmailRequest("join", emailAddress, new Date(now).toISOString(), new Date(now - EMAIL_ASK_WINDOW_MS).toISOString());
       if (count > EMAILS_PER_ADDRESS) {
         // The count is of the emails sent, or being sent, so that one the provider refuses frees a place.
-        await this.store.uncountEmailRequest(emailAddress, countedSince);
+        await this.store.uncountEmailRequest("join", emailAddress, countedSince);
         return "enough";
       }
       return { name: current.name, branding: emailBrandingOf(current, origin), member: (await this.store.takenEmailAddresses([emailAddress])).size > 0, countedSince };
@@ -3073,7 +3077,7 @@ export class Workspace extends DurableObject<Env> {
     const email = asked.member
       ? alreadyAMemberEmail(emailAddress, asked.name, `${origin}/session/new?${new URLSearchParams({ email_address: emailAddress })}`, asked.branding)
       : emailDomainLinkEmail(emailAddress, asked.name, `${origin}${emailSignUpLink(link.token)}`, asked.branding);
-    if ((await sendEmail(sending.sender, sending.from, email)) !== null) return this.store.uncountEmailRequest(emailAddress, asked.countedSince);
+    if ((await sendEmail(sending.sender, sending.from, email)) !== null) return this.store.uncountEmailRequest("join", emailAddress, asked.countedSince);
     if (asked.member) return;
     // Saved one at a time, as people join, so that someone who joined as it was sent gets no link to join with again.
     await this.oneAtATime(async () => {
@@ -3379,7 +3383,13 @@ export class Workspace extends DurableObject<Env> {
         console.warn(`Signing in with ${WAY_NAMES[via]} refused: someone here has the address, which the account there doesn't say it verified`);
         return "taken";
       }
-      const person = { ...session.user, username: await this.firstFreeUsername(name, free), emailAddress: unverified ? null : member.emailAddress };
+      const emailAddress = unverified ? null : member.emailAddress;
+      const person = {
+        ...session.user,
+        username: await this.firstFreeUsername(name, free),
+        emailAddress,
+        emailVerified: member.emailVerified === true && emailAddress !== null,
+      };
       let welcomed: DirectRoom[];
       try {
         const now = new Date(session.lastActiveAt).toISOString();
@@ -3828,14 +3838,14 @@ export class Workspace extends DurableObject<Env> {
    * their sockets, as `resetPassword` does, and unlinking the accounts elsewhere they connected with the
    * password it replaces, from inside a change that's closing sockets (`closingSockets`).
    */
-  private async replacePassword(userId: UserId, passwordDigest: string): Promise<void> {
+  private async replacePassword(userId: UserId, passwordDigest: string, resetCodeDigest: string | null = null): Promise<void> {
     const now = Date.now();
     // As when signing out, until the database says it queued nothing.
     let queued = true;
     try {
       queued = await this.sessions.change(
         (session) => session.user.id === userId,
-        () => this.store.resetPassword(userId, passwordDigest, CloseCode.Reconnect, now, new Date(now).toISOString()),
+        () => this.store.resetPassword(userId, passwordDigest, CloseCode.Reconnect, now, new Date(now).toISOString(), resetCodeDigest),
       );
       this.cancelPasswordResets(userId);
     } finally {
@@ -3870,11 +3880,11 @@ export class Workspace extends DurableObject<Env> {
     for (const address of recipients) {
       this.emailInTurn(
         address,
+        "alert",
         async () => {
           await sendEmail(sending.sender, sending.from, passwordChangedEmail(address, account.name, branding));
         },
         "Could not email a password change alert",
-        false,
       );
     }
   }
@@ -3907,6 +3917,7 @@ export class Workspace extends DurableObject<Env> {
       const pending = { cancelled: false };
       const queued = this.emailInTurn(
         target.emailAddress,
+        "password_reset",
         async () => {
           try {
             await this.emailPasswordReset(target, pending, code, account, branding, sending, memberfulSite);
@@ -3954,7 +3965,7 @@ export class Workspace extends DurableObject<Env> {
    * Emails `target` either the reset code (re-verifying their active password matches `target.passwordDigest`
    * right before sending and stamping expiry once the provider accepts the email, aborting if their password,
    * email, or status changed meanwhile) or, for a passwordless user with a linked external provider, a link-free
-   * notice naming that provider. Counts against `email_link_requests` (uncounted on abort before send or provider
+   * notice naming that provider. Counts against `email_request_buckets` (uncounted on abort before send or provider
    * refusal), leaving any previous code intact on failure.
    */
   private async emailPasswordReset(
@@ -3971,24 +3982,24 @@ export class Workspace extends DurableObject<Env> {
       const providers = await this.passwordlessProvidersFor(target.userId, account, memberfulSite);
       if (pending.cancelled || providers.length === 0) return;
       const now = Date.now();
-      const { count, countedSince } = await this.store.countEmailRequest(target.emailAddress, new Date(now).toISOString(), new Date(now - EMAIL_ASK_WINDOW_MS).toISOString());
-      if (pending.cancelled || count > EMAILS_PER_ADDRESS) return this.store.uncountEmailRequest(target.emailAddress, countedSince);
+      const { count, countedSince } = await this.store.countEmailRequest("password_reset", target.emailAddress, new Date(now).toISOString(), new Date(now - EMAIL_ASK_WINDOW_MS).toISOString());
+      if (pending.cancelled || count > EMAILS_PER_ADDRESS) return this.store.uncountEmailRequest("password_reset", target.emailAddress, countedSince);
       if ((await sendEmail(sending.sender, sending.from, noPasswordSignInEmail(target.emailAddress, account.name, providers, branding))) !== null) {
-        return this.store.uncountEmailRequest(target.emailAddress, countedSince);
+        return this.store.uncountEmailRequest("password_reset", target.emailAddress, countedSince);
       }
       return;
     }
 
     const now = Date.now();
-    const { count, countedSince } = await this.store.countEmailRequest(target.emailAddress, new Date(now).toISOString(), new Date(now - EMAIL_ASK_WINDOW_MS).toISOString());
+    const { count, countedSince } = await this.store.countEmailRequest("password_reset", target.emailAddress, new Date(now).toISOString(), new Date(now - EMAIL_ASK_WINDOW_MS).toISOString());
     // The count is of the emails sent, or being sent, so that one the provider refuses frees a place.
-    if (pending.cancelled || count > EMAILS_PER_ADDRESS) return this.store.uncountEmailRequest(target.emailAddress, countedSince);
+    if (pending.cancelled || count > EMAILS_PER_ADDRESS) return this.store.uncountEmailRequest("password_reset", target.emailAddress, countedSince);
     const current = await this.store.passwordFor(target.emailAddress);
     if (pending.cancelled || !current || current.userId !== target.userId || current.passwordDigest !== target.passwordDigest) {
-      return this.store.uncountEmailRequest(target.emailAddress, countedSince);
+      return this.store.uncountEmailRequest("password_reset", target.emailAddress, countedSince);
     }
     if ((await sendEmail(sending.sender, sending.from, passwordResetCodeEmail(target.emailAddress, account.name, code.code, branding))) !== null) {
-      return this.store.uncountEmailRequest(target.emailAddress, countedSince);
+      return this.store.uncountEmailRequest("password_reset", target.emailAddress, countedSince);
     }
     if (pending.cancelled) return;
     const savedAt = Date.now();
@@ -3996,6 +4007,7 @@ export class Workspace extends DurableObject<Env> {
     await this.store.savePasswordReset({
       userId: target.userId,
       codeDigest: code.digest,
+      countedSince,
       emailAddress: target.emailAddress,
       passwordDigest: target.passwordDigest,
       createdAt,
@@ -4037,7 +4049,7 @@ export class Workspace extends DurableObject<Env> {
       // code and replacing it, which spends the code in the same transaction (`resetPassword`): a new
       // password that can't be saved leaves the code working, to try again.
       const found = await this.store.passwordResetHolder(emailAddress, codeDigest, new Date().toISOString());
-      if (found !== null) await this.replacePassword(found.userId, passwordDigest);
+      if (found !== null) await this.replacePassword(found.userId, passwordDigest, codeDigest);
       return found;
     });
     if (holder === null) return "wrong";
@@ -4062,7 +4074,8 @@ export class Workspace extends DurableObject<Env> {
     if (limited && !this.memberfulCodeAsks.attempt(ip)) return "limited";
     const email = memberfulCodeEmail(emailAddress, account.name, code.code, emailBrandingOf(account, origin));
     const keep = (kept: SavedMemberfulCode) => this.store.saveMemberfulCode(kept);
-    this.emailInTurn(emailAddress, () => this.emailMemberfulCode(emailAddress, email, code.digest, api, sending, keep, "to sign in with"), "Could not email a code to sign in with Memberful");
+    const kind = "memberful_code";
+    this.emailInTurn(emailAddress, kind, () => this.emailMemberfulCode(emailAddress, email, code.digest, api, sending, keep, kind), "Could not email a code to sign in with Memberful");
     return "asked";
   }
 
@@ -4080,28 +4093,29 @@ export class Workspace extends DurableObject<Env> {
     api: MemberfulApi,
     sending: { sender: Sender; from: Mailbox },
     keep: (code: SavedMemberfulCode) => Promise<void>,
-    purpose: "to sign in with" | "to connect an account with",
+    kind: "memberful_code" | "memberful_connection_code",
   ): Promise<void> {
+    const purpose = kind === "memberful_code" ? "to sign in with" : "to connect an account with";
     // Counting is left until Memberful finds a member, so an address nobody there has writes nothing.
-    if ((await this.store.emailRequestsOf(emailAddress, new Date(Date.now() - EMAIL_ASK_WINDOW_MS).toISOString())) >= EMAILS_PER_ADDRESS) {
+    if ((await this.store.emailRequestsOf(kind, emailAddress, new Date(Date.now() - EMAIL_ASK_WINDOW_MS).toISOString())) >= EMAILS_PER_ADDRESS) {
       return console.warn(`Emailed no Memberful code ${purpose}: the address has been emailed ${EMAILS_PER_ADDRESS} times this hour`);
     }
     const member = await this.memberfulMemberWith(api, emailAddress);
     if (member === null) return console.warn(`Emailed no Memberful code ${purpose}: Memberful couldn't be asked who has the address`);
     if (member === "nobody") return console.log(`Emailed no Memberful code ${purpose}: no member of the Memberful site has the address`);
     const now = Date.now();
-    const { count, countedSince } = await this.store.countEmailRequest(emailAddress, new Date(now).toISOString(), new Date(now - EMAIL_ASK_WINDOW_MS).toISOString());
+    const { count, countedSince } = await this.store.countEmailRequest(kind, emailAddress, new Date(now).toISOString(), new Date(now - EMAIL_ASK_WINDOW_MS).toISOString());
     // The count is of the emails sent, or being sent, so that one the provider refuses frees a place.
     if (count > EMAILS_PER_ADDRESS) {
       console.warn(`Emailed no Memberful code ${purpose}: the address has been emailed ${EMAILS_PER_ADDRESS} times this hour`);
-      return this.store.uncountEmailRequest(emailAddress, countedSince);
+      return this.store.uncountEmailRequest(kind, emailAddress, countedSince);
     }
     if ((await sendEmail(sending.sender, sending.from, email)) !== null) {
       console.warn(`Emailed no Memberful code ${purpose}: the email provider refused it`);
-      return this.store.uncountEmailRequest(emailAddress, countedSince);
+      return this.store.uncountEmailRequest(kind, emailAddress, countedSince);
     }
     const [createdAt, expiresAt] = [new Date(now).toISOString(), new Date(now + MEMBERFUL_CODE_MS).toISOString()];
-    await keep({ emailAddress, codeDigest, site: api.site, createdAt, expiresAt });
+    await keep({ emailAddress, codeDigest, site: api.site, createdAt, expiresAt, countedSince });
     console.log(`Emailed a Memberful code ${purpose}`);
   }
 
@@ -4156,7 +4170,8 @@ export class Workspace extends DurableObject<Env> {
     const email = memberfulConnectionCodeEmail(emailAddress, account.name, code.code, emailBrandingOf(account, origin));
     // Kept for them only while their password is the one that checked out, as a connection started on Memberful's page is.
     const keep = (kept: SavedMemberfulCode) => this.store.saveMemberfulConnectionCode({ ...kept, ...connecting });
-    this.emailInTurn(emailAddress, () => this.emailMemberfulCode(emailAddress, email, code.digest, api, sending, keep, "to connect an account with"), "Could not email a code to connect Memberful");
+    const kind = "memberful_connection_code";
+    this.emailInTurn(emailAddress, kind, () => this.emailMemberfulCode(emailAddress, email, code.digest, api, sending, keep, kind), "Could not email a code to connect Memberful");
     return "asked";
   }
 

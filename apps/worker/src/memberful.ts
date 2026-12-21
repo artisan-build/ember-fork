@@ -73,8 +73,9 @@ export async function memberfulFor(env: Env): Promise<MemberfulSetup | null> {
 /** The Memberful site whose members sign in, as `memberfulFor` has it, or null without its keys. */
 export const memberfulSiteFor = async (env: Env) => (await memberfulFor(env))?.site ?? null;
 
-/** Sends the browser back to sign in, which says why signing in with Memberful didn't work. */
-const backToSignIn = (request: Request, problem: MemberfulSignInProblem) => backToSignInWith(request, MEMBERFUL_PROBLEM_PARAM, problem);
+/** Sends the browser back to sign in, which says why signing in with Memberful didn't work, with `emailAddress` filled in when given. */
+const backToSignIn = (request: Request, problem: MemberfulSignInProblem, emailAddress?: string | null) =>
+  backToSignInWith(request, MEMBERFUL_PROBLEM_PARAM, problem, emailAddress);
 
 /** Sends the browser back to `returnPath`, a page of the workspace, which says how connecting Memberful went: `outcome`. */
 const backTo = (request: Request, returnPath: string, outcome: MemberfulSignInProblem | typeof MEMBERFUL_CONNECTED) =>
@@ -176,7 +177,8 @@ async function signedInWithMemberful(request: Request, env: Env): Promise<Respon
   const ip = clientIpOf(request, env) ?? "unknown";
   const connection = kept.connecting ? await tokenDigest(kept.state, env.SESSION_SECRET) : null;
   const [begun, signedIn] = await Promise.all([workspace(env).beginSignInElsewhere(ip, connection), authenticate(request, env)]);
-  const back = (problem: MemberfulSignInProblem) => (signedIn ? backTo(request, kept.returnPath, problem) : backToSignIn(request, problem));
+  const back = (problem: MemberfulSignInProblem, emailAddress?: string | null) =>
+    signedIn ? backTo(request, kept.returnPath, problem) : backToSignIn(request, problem, emailAddress);
   if (begun === "limited") return back("refused");
   if (begun === "expired") return back("failed");
   const member = await memberWhoSignedIn(keys, code);
@@ -195,7 +197,7 @@ async function signedInWithMemberful(request: Request, env: Env): Promise<Respon
   if (user === "joined") return redirect(new URL(welcomePath(kept.returnPath), request.url).href, sessionCookie(request, token));
   if (typeof user === "string") {
     console.warn(`${connecting === null ? "Signing in" : "Connecting an account"} with Memberful refused: ${user}`);
-    return back(user);
+    return back(user, connecting === null && user === "taken" ? member.emailAddress : null);
   }
   return redirect(new URL(kept.returnPath, request.url).href, sessionCookie(request, token));
 }
