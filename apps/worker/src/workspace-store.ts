@@ -412,14 +412,19 @@ export interface AssistantPicks {
   model: string | null;
 }
 
-/** Someone who signs in with a Memberful account, which no account here is linked to yet. */
+/** Which kind of email an address's hourly request count is for, each counted apart from the others. */
+export type EmailRequestKind = "join" | "password_reset" | "memberful_code" | "memberful_connection_code";
+
+/** Someone who signs in with an account elsewhere, which no account here is linked to yet. */
 export interface NewLinkedPerson {
   id: UserId;
   name: string;
   /** The username they start with, or null for none. */
   username: string | null;
-  /** Their Memberful account's email address, or null for one Ember can't keep. */
+  /** Their account's email address, or null for one Ember can't keep. */
   emailAddress: string | null;
+  /** Whether the address was proven theirs, by the provider or a code Ember emailed to it. */
+  emailVerified?: boolean;
 }
 
 /**
@@ -527,6 +532,7 @@ export interface SavedPasswordReset {
   codeDigest: string;
   emailAddress: string;
   passwordDigest: string;
+  countedSince: string;
   createdAt: string;
   expiresAt: string;
 }
@@ -539,6 +545,7 @@ export interface SavedMemberfulCode {
   emailAddress: string;
   codeDigest: string;
   site: string;
+  countedSince: string;
   createdAt: string;
   expiresAt: string;
 }
@@ -1134,34 +1141,42 @@ const SPEND_EMAIL_LINKS = `DELETE FROM email_links WHERE kind IN (${INVITATION},
 const FORGET_EXPIRED_EMAIL_DOMAIN_LINKS = `DELETE FROM email_links WHERE kind = ${EMAIL_DOMAIN} AND expires_at <= ?1`;
 
 /** Forgets the counts of the times addresses were asked for whose hour began at ?1 or before. */
-const FORGET_EMAIL_LINK_REQUESTS = `DELETE FROM email_link_requests WHERE counted_since <= ?1`;
+const FORGET_EMAIL_REQUEST_BUCKETS = `DELETE FROM email_request_buckets WHERE counted_since <= ?1`;
 
 /**
- * Counts a time the address ?1 was asked for, at ?2, answering how many it's had in the hour its count
- * is of, which starts again at ?2 once it began at ?3 or before, and when that hour began.
+ * Counts a time the address ?2 was asked for under kind ?1, at ?3, answering how many it's had in the
+ * hour its count is of, which starts again at ?3 once it began at ?4 or before, and when that hour began.
  */
-const COUNT_EMAIL_LINK_REQUEST = `INSERT INTO email_link_requests (email_address, counted_since, count) VALUES (lower(?1), ?2, 1)
-  ON CONFLICT (email_address) DO UPDATE SET
-    counted_since = CASE WHEN email_link_requests.counted_since > ?3 THEN email_link_requests.counted_since ELSE excluded.counted_since END,
-    count = CASE WHEN email_link_requests.counted_since > ?3 THEN email_link_requests.count + 1 ELSE 1 END
+const COUNT_EMAIL_REQUEST = `INSERT INTO email_request_buckets (kind, email_address, counted_since, count) VALUES (?1, lower(?2), ?3, 1)
+  ON CONFLICT (kind, email_address) DO UPDATE SET
+    counted_since = CASE WHEN email_request_buckets.counted_since > ?4 THEN email_request_buckets.counted_since ELSE excluded.counted_since END,
+    count = CASE WHEN email_request_buckets.counted_since > ?4 THEN email_request_buckets.count + 1 ELSE 1 END
   RETURNING count, counted_since`;
 
-/** How many times the address ?1 has been counted in the hour its count is of, if that hour began after ?2. */
-const EMAIL_LINK_REQUESTS_OF = `SELECT count FROM email_link_requests WHERE email_address = lower(?1) AND counted_since > ?2`;
+/** How many times the address ?2 has been counted under kind ?1 in the hour its count is of, if that hour began after ?3. */
+const EMAIL_REQUESTS_OF = `SELECT count FROM email_request_buckets WHERE kind = ?1 AND email_address = lower(?2) AND counted_since > ?3`;
 
-/** Takes back a time the address ?1 was counted in the hour that began at ?2, while its count is of that hour still. */
-const UNCOUNT_EMAIL_LINK_REQUEST = `UPDATE email_link_requests SET count = count - 1 WHERE email_address = lower(?1) AND counted_since = ?2 AND count > 0`;
+/** Takes back a time the address ?2 was counted under kind ?1 in the hour that began at ?3, while its count is of that hour still. */
+const UNCOUNT_EMAIL_REQUEST = `UPDATE email_request_buckets SET count = count - 1 WHERE kind = ?1 AND email_address = lower(?2) AND counted_since = ?3 AND count > 0`;
+
+/**
+ * Run just before deleting the matching code in the same batch. A replaced or spent code matches
+ * nothing, and a code from an earlier hour (or with no recorded hour) can't free a place now.
+ */
+const refundCode = (kind: Exclude<EmailRequestKind, "join">, source: string) =>
+  `UPDATE email_request_buckets SET count = count - 1 WHERE kind = '${kind}' AND count > 0
+    AND (email_address, counted_since) = (SELECT lower(email_address), counted_since FROM ${source})`;
 
 /**
  * A change that leaves what's stored as it was, for the batch of a lookup whose answer mustn't say, by
  * how soon it comes, whether it found anything to change: a Durable Object keeps its answers back until
  * what it wrote is stored for good, and D1 takes longer over a batch that writes, so a lookup that wrote
- * only for some addresses would answer those later. It counts a time nobody was asked for, under a name
- * no address is counted under, since they're counted in lowercase, and forgets it.
+ * only for some addresses would answer those later. It counts a time nobody was asked for, under a kind
+ * and name no address is counted under, since they're counted in lowercase, and forgets it.
  */
 const passingChange = (): Statement[] => [
-  statement(`INSERT OR REPLACE INTO email_link_requests (email_address, counted_since, count) VALUES ('Nobody', '', 0)`),
-  statement(`DELETE FROM email_link_requests WHERE email_address = 'Nobody'`),
+  statement(`INSERT OR REPLACE INTO email_request_buckets (kind, email_address, counted_since, count) VALUES ('Nobody', 'Nobody', '', 0)`),
+  statement(`DELETE FROM email_request_buckets WHERE kind = 'Nobody' AND email_address = 'Nobody'`),
 ];
 
 /**
@@ -1169,10 +1184,12 @@ const passingChange = (): Statement[] => [
  * they had, for the address ?3 and the password whose digest is ?4, made at ?5 and working until ?6, and
  * not tried yet—only while they are still active with that address and password.
  */
-const SAVE_PASSWORD_RESET = `INSERT INTO password_resets (user_id, code_digest, email_address, password_digest, created_at, expires_at)
-  SELECT id, ?2, ?3, ?4, ?5, ?6 FROM users WHERE id = ?1 AND status = ${ACTIVE} AND email_address = ?3 AND password_digest = ?4
+const SAVE_PASSWORD_RESET = `INSERT INTO password_resets (user_id, code_digest, email_address, password_digest, created_at, expires_at, counted_since)
+  SELECT id, ?2, ?3, ?4, ?5, ?6, ?7 FROM users WHERE id = ?1 AND status = ${ACTIVE} AND email_address = ?3 AND password_digest = ?4
   ON CONFLICT (user_id) DO UPDATE SET code_digest = excluded.code_digest, email_address = excluded.email_address, password_digest = excluded.password_digest,
-    created_at = excluded.created_at, expires_at = excluded.expires_at, attempts = 0`;
+    created_at = excluded.created_at, expires_at = excluded.expires_at, counted_since = excluded.counted_since, attempts = 0`;
+
+const REFUND_PASSWORD_RESET = refundCode("password_reset", "password_resets WHERE user_id = ?1 AND code_digest = ?2");
 
 /** Deletes the codes to reset a password that stopped working at ?1 or before, which nobody used. */
 const FORGET_EXPIRED_PASSWORD_RESETS = `DELETE FROM password_resets WHERE expires_at <= ?1`;
@@ -1212,8 +1229,9 @@ const PASSWORD_RESET_HOLDER_LOWER = `SELECT user_id, email_address FROM password
  * member of the site ?3 who has it, made at ?4 and working until ?5, in place of any the address had, and
  * not tried yet. The address is kept in lowercase, so that its case keeps no code of its own.
  */
-const SAVE_MEMBERFUL_CODE = `INSERT INTO memberful_codes (email_address, code_digest, site, created_at, expires_at) VALUES (lower(?1), ?2, ?3, ?4, ?5)
-  ON CONFLICT (email_address) DO UPDATE SET code_digest = excluded.code_digest, site = excluded.site, created_at = excluded.created_at, expires_at = excluded.expires_at, attempts = 0`;
+const SAVE_MEMBERFUL_CODE = `INSERT INTO memberful_codes (email_address, code_digest, site, created_at, expires_at, counted_since) VALUES (lower(?1), ?2, ?3, ?4, ?5, ?6)
+  ON CONFLICT (email_address) DO UPDATE SET code_digest = excluded.code_digest, site = excluded.site,
+    created_at = excluded.created_at, expires_at = excluded.expires_at, counted_since = excluded.counted_since, attempts = 0`;
 
 /** Deletes the codes to sign in with Memberful that stopped working at ?1 or before, which nobody used. */
 const FORGET_EXPIRED_MEMBERFUL_CODES = `DELETE FROM memberful_codes WHERE expires_at <= ?1`;
@@ -1222,7 +1240,9 @@ const FORGET_EXPIRED_MEMBERFUL_CODES = `DELETE FROM memberful_codes WHERE expire
 const TRY_MEMBERFUL_CODE = `UPDATE memberful_codes SET attempts = attempts + 1 WHERE email_address = lower(?1) AND expires_at > ?2 AND attempts < ?3 RETURNING code_digest, site`;
 
 /** Spends that code, if its digest is ?3, answering it if it did. */
-const SPEND_MEMBERFUL_CODE = `DELETE FROM memberful_codes WHERE email_address = lower(?1) AND expires_at > ?2 AND code_digest = ?3 RETURNING code_digest`;
+const MEMBERFUL_CODE_TO_SPEND = "memberful_codes WHERE email_address = lower(?1) AND expires_at > ?2 AND code_digest = ?3";
+const REFUND_MEMBERFUL_CODE = refundCode("memberful_code", MEMBERFUL_CODE_TO_SPEND);
+const SPEND_MEMBERFUL_CODE = `DELETE FROM ${MEMBERFUL_CODE_TO_SPEND} RETURNING code_digest`;
 
 /** The active person whose email address is exactly ?, and their password's digest, unless they have no password. */
 const PASSWORD_FOR = `SELECT id, password_digest FROM users WHERE email_address = ? AND status = ${ACTIVE} AND password_digest <> ''`;
@@ -1349,10 +1369,10 @@ const CONNECT_IDENTITY = `INSERT INTO identities (issuer, subject, user_id, chec
  * not tried yet, if they can connect one and their password's digest is still ?2, or "" without one, as it
  * was checked. The address is kept in lowercase, as a code to sign in with's is.
  */
-const SAVE_MEMBERFUL_CONNECTION_CODE = `INSERT INTO memberful_connection_codes (user_id, password_digest, email_address, code_digest, site, created_at, expires_at)
-  SELECT id, ?2, lower(?3), ?4, ?5, ?6, ?7 FROM users WHERE id = ?1 AND ${CONNECTABLE} AND coalesce(password_digest, '') = ?2
+const SAVE_MEMBERFUL_CONNECTION_CODE = `INSERT INTO memberful_connection_codes (user_id, password_digest, email_address, code_digest, site, created_at, expires_at, counted_since)
+  SELECT id, ?2, lower(?3), ?4, ?5, ?6, ?7, ?8 FROM users WHERE id = ?1 AND ${CONNECTABLE} AND coalesce(password_digest, '') = ?2
   ON CONFLICT (user_id) DO UPDATE SET password_digest = excluded.password_digest, email_address = excluded.email_address, code_digest = excluded.code_digest,
-    site = excluded.site, created_at = excluded.created_at, expires_at = excluded.expires_at, attempts = 0`;
+    site = excluded.site, created_at = excluded.created_at, expires_at = excluded.expires_at, counted_since = excluded.counted_since, attempts = 0`;
 
 /** Deletes the codes to connect a Memberful account that stopped working at ?1 or before, which nobody used. */
 const FORGET_EXPIRED_MEMBERFUL_CONNECTION_CODES = `DELETE FROM memberful_connection_codes WHERE expires_at <= ?1`;
@@ -1366,7 +1386,9 @@ const TRY_MEMBERFUL_CONNECTION_CODE = `UPDATE memberful_connection_codes SET att
   WHERE user_id = ?1 AND email_address = lower(?2) AND expires_at > ?3 AND attempts < ?4 RETURNING code_digest, site, password_digest`;
 
 /** Spends the person ?1's code to connect a Memberful account, while it works at ?2, if its digest is ?3, answering it if it did. */
-const SPEND_MEMBERFUL_CONNECTION_CODE = `DELETE FROM memberful_connection_codes WHERE user_id = ?1 AND expires_at > ?2 AND code_digest = ?3 RETURNING code_digest`;
+const CONNECTION_CODE_TO_SPEND = "memberful_connection_codes WHERE user_id = ?1 AND expires_at > ?2 AND code_digest = ?3";
+const REFUND_MEMBERFUL_CONNECTION_CODE = refundCode("memberful_connection_code", CONNECTION_CODE_TO_SPEND);
+const SPEND_MEMBERFUL_CONNECTION_CODE = `DELETE FROM ${CONNECTION_CODE_TO_SPEND} RETURNING code_digest`;
 
 /**
  * Links the account at issuer ?1 with subject ?2, signed in with by way of ?8, its membership read at ?3,
@@ -4934,11 +4956,12 @@ export class WorkspaceStore {
   ): Promise<DirectRoom[]> {
     const results = await this.db.batch([
       statement(
-        `INSERT INTO users (id, name, username, email_address, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?)`,
+        `INSERT INTO users (id, name, username, email_address, email_verified_at, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?)`,
         person.id,
         person.name,
         person.username,
         person.emailAddress,
+        person.emailVerified && person.emailAddress !== null ? now : null,
         now,
         now,
       ),
@@ -5322,26 +5345,25 @@ export class WorkspaceStore {
   }
 
   /**
-   * Counts a time someone asked Ember to email `emailAddress`, whatever its case, at `now`: a link to join
-   * with it at the email domains, or a code to reset its password or sign in with Memberful. Answers how
-   * many times it's been asked for in the hour its count is of, and when that hour began, which starts
-   * again once `since` is past, when the counts whose hour is over are forgotten.
+   * Counts a time someone asked Ember to email `emailAddress`, whatever its case, for `kind`, at `now`.
+   * Answers how many times it's been asked for that kind in the hour its count is of, and when that hour
+   * began, which starts again once `since` is past, when the counts whose hour is over are forgotten.
    */
-  async countEmailRequest(emailAddress: string, now: string, since: string): Promise<{ count: number; countedSince: string }> {
-    const [, counted] = await this.db.batch([statement(FORGET_EMAIL_LINK_REQUESTS, since), statement(COUNT_EMAIL_LINK_REQUEST, emailAddress, now, since)]);
+  async countEmailRequest(kind: EmailRequestKind, emailAddress: string, now: string, since: string): Promise<{ count: number; countedSince: string }> {
+    const [, counted] = await this.db.batch([statement(FORGET_EMAIL_REQUEST_BUCKETS, since), statement(COUNT_EMAIL_REQUEST, kind, emailAddress, now, since)]);
     const [row] = counted as Array<{ count: number; counted_since: string }>;
     return { count: row!.count, countedSince: row!.counted_since };
   }
 
-  /** How many times `countEmailRequest` has counted `emailAddress` in the hour its count is of, if that hour began after `since`, and else 0. */
-  async emailRequestsOf(emailAddress: string, since: string): Promise<number> {
-    const [row] = await this.db.all<{ count: number }>(EMAIL_LINK_REQUESTS_OF, emailAddress, since);
+  /** How many times `countEmailRequest` has counted `emailAddress` for `kind` in the hour its count is of, if that hour began after `since`, and else 0. */
+  async emailRequestsOf(kind: EmailRequestKind, emailAddress: string, since: string): Promise<number> {
+    const [row] = await this.db.all<{ count: number }>(EMAIL_REQUESTS_OF, kind, emailAddress, since);
     return row?.count ?? 0;
   }
 
-  /** Takes back a time `countEmailRequest` counted `emailAddress` in the hour that began at `countedSince`, unless its count has started again since. */
-  async uncountEmailRequest(emailAddress: string, countedSince: string): Promise<void> {
-    await this.db.run(UNCOUNT_EMAIL_LINK_REQUEST, emailAddress, countedSince);
+  /** Takes back a time `countEmailRequest` counted `emailAddress` for `kind` in the hour that began at `countedSince`, unless its count has started again since. */
+  async uncountEmailRequest(kind: EmailRequestKind, emailAddress: string, countedSince: string): Promise<void> {
+    await this.db.run(UNCOUNT_EMAIL_REQUEST, kind, emailAddress, countedSince);
   }
 
   /**
@@ -5359,10 +5381,10 @@ export class WorkspaceStore {
    * deleting in the same batch the codes that stopped working by the time it was made, which nobody
    * used, so that those don't pile up.
    */
-  async savePasswordReset({ userId, codeDigest, emailAddress, passwordDigest, createdAt, expiresAt }: SavedPasswordReset): Promise<void> {
+  async savePasswordReset({ userId, codeDigest, emailAddress, passwordDigest, createdAt, expiresAt, countedSince }: SavedPasswordReset): Promise<void> {
     await this.db.batch([
       statement(FORGET_EXPIRED_PASSWORD_RESETS, createdAt),
-      statement(SAVE_PASSWORD_RESET, userId, codeDigest, emailAddress, passwordDigest, createdAt, expiresAt),
+      statement(SAVE_PASSWORD_RESET, userId, codeDigest, emailAddress, passwordDigest, createdAt, expiresAt, countedSince),
     ]);
   }
 
@@ -5403,8 +5425,8 @@ export class WorkspaceStore {
    * deleting in the same batch the codes that stopped working by the time it was made, which nobody used,
    * so that those don't pile up.
    */
-  async saveMemberfulCode({ emailAddress, codeDigest, site, createdAt, expiresAt }: SavedMemberfulCode): Promise<void> {
-    await this.db.batch([statement(FORGET_EXPIRED_MEMBERFUL_CODES, createdAt), statement(SAVE_MEMBERFUL_CODE, emailAddress, codeDigest, site, createdAt, expiresAt)]);
+  async saveMemberfulCode({ emailAddress, codeDigest, site, createdAt, expiresAt, countedSince }: SavedMemberfulCode): Promise<void> {
+    await this.db.batch([statement(FORGET_EXPIRED_MEMBERFUL_CODES, createdAt), statement(SAVE_MEMBERFUL_CODE, emailAddress, codeDigest, site, createdAt, expiresAt, countedSince)]);
   }
 
   /**
@@ -5421,7 +5443,11 @@ export class WorkspaceStore {
 
   /** Spends the code to sign in with Memberful whose digest is `codeDigest`, while it works for `emailAddress` at `now`, answering whether it did. */
   async spendMemberfulCode(emailAddress: string, codeDigest: string, now: string): Promise<boolean> {
-    return (await this.db.all(SPEND_MEMBERFUL_CODE, emailAddress, now, codeDigest)).length > 0;
+    const [, spent] = await this.db.batch([
+      statement(REFUND_MEMBERFUL_CODE, emailAddress, now, codeDigest),
+      statement(SPEND_MEMBERFUL_CODE, emailAddress, now, codeDigest),
+    ]);
+    return spent!.length > 0;
   }
 
   /**
@@ -5430,10 +5456,10 @@ export class WorkspaceStore {
    * password has changed since it checked out, deleting in the same batch the codes that stopped working
    * by the time it was made, which nobody used.
    */
-  async saveMemberfulConnectionCode({ userId, passwordDigest, emailAddress, codeDigest, site, createdAt, expiresAt }: SavedMemberfulConnectionCode): Promise<void> {
+  async saveMemberfulConnectionCode({ userId, passwordDigest, emailAddress, codeDigest, site, createdAt, expiresAt, countedSince }: SavedMemberfulConnectionCode): Promise<void> {
     await this.db.batch([
       statement(FORGET_EXPIRED_MEMBERFUL_CONNECTION_CODES, createdAt),
-      statement(SAVE_MEMBERFUL_CONNECTION_CODE, userId, passwordDigest, emailAddress, codeDigest, site, createdAt, expiresAt),
+      statement(SAVE_MEMBERFUL_CONNECTION_CODE, userId, passwordDigest, emailAddress, codeDigest, site, createdAt, expiresAt, countedSince),
     ]);
   }
 
@@ -5452,7 +5478,11 @@ export class WorkspaceStore {
 
   /** Spends `userId`'s code to connect a Memberful account whose digest is `codeDigest`, while it works at `now`, answering whether it did. */
   async spendMemberfulConnectionCode(userId: UserId, codeDigest: string, now: string): Promise<boolean> {
-    return (await this.db.all(SPEND_MEMBERFUL_CONNECTION_CODE, userId, now, codeDigest)).length > 0;
+    const [, spent] = await this.db.batch([
+      statement(REFUND_MEMBERFUL_CONNECTION_CODE, userId, now, codeDigest),
+      statement(SPEND_MEMBERFUL_CONNECTION_CODE, userId, now, codeDigest),
+    ]);
+    return spent!.length > 0;
   }
 
   /** Whether `userId` may sign in with a password while Memberful is members only, as an active administrator, or someone who joined with an invitation, may. */
@@ -5603,19 +5633,30 @@ export class WorkspaceStore {
    * Gives someone the password `passwordDigest` is the digest of, recording when, and ends all their
    * sessions, keeping their role and status, and forgets their push subscriptions, the accounts
    * elsewhere their old password started connecting, or connected (`UNLINK_ON_RESET`), and any
-   * code they were emailed to reset it. In the same transaction it queues closing each session's
-   * sockets with `code` in every room they're in, due at `dueAt`, as signing out does. Answers whether
-   * it queued any.
+   * code they were emailed to reset it. When `resetCodeDigest` is given (a reset with an emailed
+   * code), marks their email address verified at `now` and forgives a slot in its password-reset bucket
+   * in the same batch. In the same transaction it queues closing each session's sockets with `code` in
+   * every room they're in, due at `dueAt`, as signing out does. Answers whether it queued any.
    */
-  async resetPassword(userId: UserId, passwordDigest: string, code: CloseCode, dueAt: number, now: string): Promise<boolean> {
+  async resetPassword(
+    userId: UserId,
+    passwordDigest: string,
+    code: CloseCode,
+    dueAt: number,
+    now: string,
+    resetCodeDigest: string | null = null,
+  ): Promise<boolean> {
     const [queued] = await this.db.batch([
       statement(QUEUE_PERSON_SESSION_REVOCATIONS, SESSION_TAG_PREFIX, code, dueAt, userId),
       statement(UNLINK_ON_RESET, userId),
-      statement(`UPDATE users SET password_digest = ?, updated_at = ? WHERE id = ?`, passwordDigest, now, userId),
+      resetCodeDigest !== null
+        ? statement(`UPDATE users SET password_digest = ?, email_verified_at = ?, updated_at = ? WHERE id = ?`, passwordDigest, now, now, userId)
+        : statement(`UPDATE users SET password_digest = ?, updated_at = ? WHERE id = ?`, passwordDigest, now, userId),
       statement(`DELETE FROM sessions WHERE user_id = ?`, userId),
       statement(`DELETE FROM push_subscriptions WHERE user_id = ?`, userId),
       statement(`DELETE FROM pending_identities WHERE user_id = ?`, userId),
       statement(`DELETE FROM memberful_connection_codes WHERE user_id = ?`, userId),
+      ...(resetCodeDigest !== null ? [statement(REFUND_PASSWORD_RESET, userId, resetCodeDigest)] : []),
       statement(`DELETE FROM password_resets WHERE user_id = ?`, userId),
     ]);
     return queued!.length > 0;

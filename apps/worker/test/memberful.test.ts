@@ -245,7 +245,8 @@ async function signInWithMemberful({ returnTo = null, ip = IP }: { returnTo?: st
 const locationOf = (response: Response) => response.headers.get("Location");
 
 /** Where the callback sends the browser back to sign in, saying why signing in with Memberful didn't work. */
-const backToSignIn = (problem: string) => `${origin}/session/new?memberful=${problem}`;
+const backToSignIn = (problem: string, emailAddress?: string) =>
+  `${origin}/session/new?${new URLSearchParams({ memberful: problem, ...(emailAddress ? { email_address: emailAddress } : {}) })}`;
 
 /** The session a callback's answer signs the browser in with, as the app sees it. */
 async function signedInAs(response: Response): Promise<Me> {
@@ -545,7 +546,7 @@ describe("Sign in with Memberful", () => {
       await joinAsGrace();
       fakeMemberful(gracesAccount);
       const warnings = vi.spyOn(console, "warn").mockImplementation(() => {});
-      expect(locationOf(await signInWithMemberful())).toBe(backToSignIn("taken"));
+      expect(locationOf(await signInWithMemberful())).toBe(backToSignIn("taken", grace.emailAddress));
       // Memberful's page doesn't say the address is verified, so nothing tried to link by it.
       expect(warnings).toHaveBeenCalledWith(expect.stringContaining("as Memberful didn't say the address was verified, so linking by it wasn't tried"));
       expect((await signInWithPassword({ emailAddress: grace.emailAddress, password: grace.password })).status).toBe(201);
@@ -663,10 +664,19 @@ describe("Sign in with Memberful", () => {
 
       const user = await signedInAs(response);
       expect(user).toEqual({ id: expect.any(String), name: "Katherine Johnson", administrator: false });
-      const [stored] = (await workspaceSql("SELECT name, username, email_address, password_digest, role, status, guest FROM users WHERE id = ?", user.id)) as Array<
+      const [stored] = (await workspaceSql("SELECT name, username, email_address, email_verified_at, password_digest, role, status, guest FROM users WHERE id = ?", user.id)) as Array<
         Record<string, unknown>
       >;
-      expect(stored).toEqual({ name: "Katherine Johnson", username: "katherinejohnson", email_address: "katherine@example.com", password_digest: null, role: 0, status: 0, guest: 0 });
+      expect(stored).toEqual({
+        name: "Katherine Johnson",
+        username: "katherinejohnson",
+        email_address: "katherine@example.com",
+        email_verified_at: null,
+        password_digest: null,
+        role: 0,
+        status: 0,
+        guest: 0,
+      });
       expect(await identities()).toEqual([{ issuer: SITE, subject: "4242", user_id: user.id }]);
       expect(await workspaceSql("SELECT ip_address, user_agent FROM sessions WHERE user_id = ?", user.id)).toEqual([
         { ip_address: IP, user_agent: "Katherine's laptop" },
@@ -724,7 +734,7 @@ describe("Sign in with Memberful", () => {
       await setUpWithMemberful();
       fakeMemberful({ email: ada.emailAddress });
       const response = await signInWithMemberful();
-      expect(locationOf(response)).toBe(backToSignIn("taken"));
+      expect(locationOf(response)).toBe(backToSignIn("taken", ada.emailAddress));
       expect(response.headers.getSetCookie()).toEqual(["__Host-memberful_state=; Path=/; Max-Age=0; HttpOnly; SameSite=Lax; Secure"]);
       expect(await count("users")).toBe(1);
       expect(await count("identities")).toBe(0);
@@ -2040,13 +2050,13 @@ describe("A new password", () => {
     expect(await identities()).toEqual([]);
     expect(await signsIn(member)).toBe(true);
     // Memberful knows her account, but it's connected to nobody here, and her email address is hers.
-    expect(locationOf(await signInWithMemberful())).toBe(backToSignIn("taken"));
+    expect(locationOf(await signInWithMemberful())).toBe(backToSignIn("taken", grace.emailAddress));
 
     await connectGrace(member, "a new password");
     await runInDurableObject(workspaceStub(), (workspace: Workspace) => workspace.resetPassword(grace.emailAddress, "recovery digest"));
     expect(await identities()).toEqual([]);
     expect(await signsIn(member)).toBe(false);
-    expect(locationOf(await signInWithMemberful())).toBe(backToSignIn("taken"));
+    expect(locationOf(await signInWithMemberful())).toBe(backToSignIn("taken", grace.emailAddress));
     void site;
   });
 
@@ -2160,7 +2170,7 @@ describe("Disconnect Memberful", () => {
     expect(await subscriptions()).toEqual([{ user_id: member.user.id, endpoint: endpointOf("desk") }]);
 
     // Memberful signs her in no more, until she connects an account again, which she can.
-    expect(locationOf(await signInWithMemberful())).toBe(backToSignIn("taken"));
+    expect(locationOf(await signInWithMemberful())).toBe(backToSignIn("taken", grace.emailAddress));
     const again = await disconnect(member, { currentPassword: grace.password });
     expect(again.status).toBe(404);
     expect(await again.json()).toEqual({ error: MEMBERFUL_NOT_CONNECTED });

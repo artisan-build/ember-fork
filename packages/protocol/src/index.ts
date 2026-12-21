@@ -157,10 +157,13 @@ export {
   NEW_DIRECT_PATH,
   pageAfterWelcome,
   PASSWORD_RESET_PATH,
+  PASSWORD_SIGN_IN_WAY,
   PROFILE_PATH,
   PUSH_SUBSCRIPTIONS_PATH,
   SEARCHES_PATH,
+  SIGN_IN_WAY_PARAM,
   signInReturnPathIn,
+  signInWithPasswordPath,
   SIGN_UP_PATH,
   threadPath,
   THREADS_PATH,
@@ -1599,7 +1602,7 @@ export const PASSWORD_RESET_LIMITED = "Too many tries. Please wait a few minutes
 export const PASSWORD_RESET_DONE = "Your password has been reset.";
 
 /** What the sign-in page says once a new password has been chosen by someone who signs in themselves. */
-export const PASSWORD_RESET_SIGN_IN = "Your password has been reset. Sign in with it.";
+export const PASSWORD_RESET_SIGN_IN = "Your password has been reset. Sign in with your new Ember password.";
 
 /**
  * A member of the Memberful site asking Ember to email them a code to sign in with, as the sign-in page
@@ -1816,10 +1819,10 @@ export const MEMBERFUL_SIGN_IN_PROBLEMS = {
   /**
    * Someone here has the Memberful account's email address already, which matches accounts only where a
    * code Ember emailed proved it the member's, and someone other than an administrator proved it theirs
-   * here too, by joining with a link emailed to it. Anyone else connects theirs themselves, as signing in
-   * with that password does while Memberful is members only.
+   * here too, by joining with a link emailed to it or resetting their password with a code emailed to it.
+   * The password may sign them in directly or lead to a separate connection step.
    */
-  taken: "Someone here has your Memberful email address already. If that's you, sign in with your password.",
+  taken: "Your Memberful email matches an account here. Enter your Ember password to confirm it's yours.",
   /** The Memberful account is connected to someone else here already. */
   claimed: "That Memberful account is connected to someone else here.",
   /** Your account is connected to another account at the Memberful site already. */

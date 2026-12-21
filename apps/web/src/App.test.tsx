@@ -1257,7 +1257,7 @@ describe("Join with an email domain", () => {
 });
 
 describe("Reset a forgotten password with an emailed code", () => {
-  const resetPage = () => screen.findByRole("heading", { level: 1, name: "Reset your password" });
+  const resetPage = () => screen.findByRole("heading", { level: 1, name: "Reset your Ember password" });
 
   it("offers it from the sign-in page while Ember can send email", async () => {
     serve({ signedIn: false, passwordResetCodes: true });
@@ -1272,7 +1272,7 @@ describe("Reset a forgotten password with an emailed code", () => {
     serve({ signedIn: false, passwordResetCodes: true });
     render(<App />);
     expect(await resetPage()).toBeInTheDocument();
-    expect(screen.getByRole("button", { name: "Email me a code" })).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Request a reset code" })).toBeInTheDocument();
     expect(location.pathname).toBe("/passwords/new");
     expect(sessionStorage.getItem("ember:return-to")).toBe("/rooms/general");
   });

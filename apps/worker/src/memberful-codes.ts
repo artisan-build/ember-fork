@@ -121,7 +121,7 @@ export async function signInWithMemberfulCode(request: Request, env: Env): Promi
   if (outcome === "unchecked") return formAnswer({ error: MEMBERFUL_CODE_UNCHECKED }, 503);
   // Someone new chooses how people here see them first.
   if (outcome === "joined") return formAnswer({ joined: true } satisfies MemberfulCodeSignedIn, 201, sessionCookie(request, token));
-  // Someone here has the address, but never proved it theirs, so their password connects their Memberful account, as on Memberful's page.
+  // The address alone couldn't link the accounts. The password response determines whether a connection is needed.
   if (outcome === "taken") return formAnswer({ error: MEMBERFUL_SIGN_IN_PROBLEMS.taken, field: "password" }, 403);
   if (typeof outcome === "string") return formAnswer({ error: MEMBERFUL_SIGN_IN_PROBLEMS[outcome] }, 403);
   return formAnswer({ user: outcome } satisfies MemberfulCodeSignedIn, 201, sessionCookie(request, token));
