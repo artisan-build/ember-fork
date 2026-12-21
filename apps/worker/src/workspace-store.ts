@@ -371,6 +371,8 @@ export interface DirectoryEntry extends User {
   avatarInvertDark: boolean;
   /** Whether they're an AI agent, @ember or one an administrator made, deleted ones too. */
   agent: boolean;
+  /** Whether the single sign-on provider lists them in the pro group (sso-profile.ts). */
+  pro?: boolean;
   /**
    * Whom an AI agent is kept for: "admins" for one only administrators can ask, "admin-dms" for one only
    * their direct messages reach, which nobody else is told of, even once it's deleted, or null for an
@@ -379,6 +381,18 @@ export interface DirectoryEntry extends User {
   keptFor: KeptFor | null;
   /** When the pause of their notifications ends, which may have passed, or null while they haven't paused them. */
   pausedUntil: string | null;
+}
+
+/**
+ * Where someone's avatar came from: `avatarKey`, the one they have, if any, `source`, "sso" for the
+ * single sign-on provider's picture, at `picture`, "own" for one they chose, or null before either, and
+ * when they last changed.
+ */
+export interface SsoAvatar {
+  avatarKey: string | null;
+  source: string | null;
+  picture: string | null;
+  updatedAt: string;
 }
 
 /** Whom an AI agent that not everyone can ask is kept for (`AgentAccess`). */
@@ -1501,6 +1515,7 @@ interface DirectoryRow {
   agent: number;
   agent_access: string | null;
   notifications_paused_until: string | null;
+  pro: number;
 }
 
 /** The columns that say what avatar someone has uploaded (migrations/0032_avatars.sql). */
@@ -1583,6 +1598,7 @@ const directoryEntry = (row: DirectoryRow): DirectoryEntry => ({
   agent: row.agent === 1,
   keptFor: keptForIn(row.agent_access),
   pausedUntil: row.notifications_paused_until,
+  pro: row.pro === 1,
 });
 
 interface BotRow extends DirectoryRow {
@@ -3894,7 +3910,7 @@ export const ACTIVE_PEOPLE = `SELECT id, name FROM users WHERE status = ${ACTIVE
  */
 const DIRECTORY_COLUMNS = `users.id, users.name, users.username, users.bio, users.website, users.role, users.status, users.updated_at,
   (users.avatar_variant IS NOT NULL AND users.avatar_invert_dark = 1) AS avatar_invert_dark,
-  (users.role = ${BOT} AND users.bot_token IS NULL) AS agent, users.agent_access, users.notifications_paused_until`;
+  (users.role = ${BOT} AND users.bot_token IS NULL) AS agent, users.agent_access, users.notifications_paused_until, users.sso_pro AS pro`;
 
 /** Everyone ?1 is told of, for the people directory: removed and banned people too, whose messages stay (`listedTo`). */
 const DIRECTORY = `SELECT ${DIRECTORY_COLUMNS} FROM users WHERE ${listedTo("?1")} ORDER BY id`;
@@ -7430,6 +7446,40 @@ export class WorkspaceStore {
    */
   async changeAvatar(userId: UserId, avatar: StoredPicture | null, previous: string | null, now: string, dueAt: number, invertDark?: boolean): Promise<void> {
     await this.db.batch(avatarChange(userId, avatar, previous, now, dueAt, invertDark));
+  }
+
+  /** The same, for someone changing their own, after which the single sign-on provider's picture never replaces it (sso-profile.ts). */
+  async changeOwnAvatar(userId: UserId, avatar: StoredPicture | null, previous: string | null, now: string, dueAt: number): Promise<void> {
+    await this.db.batch([...avatarChange(userId, avatar, previous, now, dueAt), statement(`UPDATE users SET avatar_source = 'own', sso_picture = NULL WHERE id = ?`, userId)]);
+  }
+
+  /** Who the account with `subject` at `issuer` is linked to, if anyone. */
+  async linkedUserId(issuer: string, subject: string): Promise<UserId | null> {
+    const [row] = await this.db.all<{ user_id: UserId }>(`SELECT user_id FROM identities WHERE issuer = ? AND subject = ?`, issuer, subject);
+    return row?.user_id ?? null;
+  }
+
+  /** Marks `userId` with the Pro badge or takes it away: whether that changed anything. */
+  async changeSsoPro(userId: UserId, pro: boolean): Promise<boolean> {
+    const changed = await this.db.all(`UPDATE users SET sso_pro = ?1 WHERE id = ?2 AND sso_pro <> ?1 RETURNING id`, pro ? 1 : 0, userId);
+    return changed.length > 0;
+  }
+
+  /** What says whether the single sign-on provider's picture may become `userId`'s avatar (sso-profile.ts), or null for nobody. */
+  async ssoAvatarOf(userId: UserId): Promise<SsoAvatar | null> {
+    const [row] = await this.db.all<{ avatar_key: string | null; avatar_source: string | null; sso_picture: string | null; updated_at: string }>(
+      `SELECT avatar_key, avatar_source, sso_picture, updated_at FROM users WHERE id = ? AND role <> ${BOT}`,
+      userId,
+    );
+    return row ? { avatarKey: row.avatar_key, source: row.avatar_source, picture: row.sso_picture, updatedAt: row.updated_at } : null;
+  }
+
+  /** Gives `userId` `avatar`, made from the single sign-on provider's picture at `picture`, as `changeAvatar` gives one. */
+  async takeSsoAvatar(userId: UserId, avatar: StoredPicture, previous: string | null, picture: string, now: string, dueAt: number): Promise<void> {
+    await this.db.batch([
+      ...avatarChange(userId, avatar, previous, now, dueAt, false),
+      statement(`UPDATE users SET avatar_source = 'sso', sso_picture = ? WHERE id = ?`, picture, userId),
+    ]);
   }
 
   /** Changes whether someone's uploaded avatar inverts its colors in dark mode, recording when. */

@@ -55,7 +55,7 @@ let listed = { secret: "", tokens: new Map<UserId, string>() };
 /**
  * The people directory's entries, each with its avatar's address: `user_avatar_path(user.avatar_token, v: ...)`,
  * `avatarInvertDark` only when its uploaded avatar inverts in dark mode, their username and website only if
- * they have one, `agent` only for an AI agent's, `adminsOnly` only for one kept for administrators, and
+ * they have one, `agent` only for an AI agent's, `pro` only for a pro's, `adminsOnly` only for one kept for administrators, and
  * `pausedUntil` only while they're active and the pause of their notifications hasn't ended.
  */
 export async function directoryOf<Entry extends DirectoryEntry>(
@@ -63,12 +63,13 @@ export async function directoryOf<Entry extends DirectoryEntry>(
   secret: string,
 ): Promise<
   Array<
-    Omit<Entry, "updatedAt" | "avatarInvertDark" | "agent" | "keptFor" | "username" | "website" | "pausedUntil"> & {
+    Omit<Entry, "updatedAt" | "avatarInvertDark" | "agent" | "keptFor" | "username" | "website" | "pausedUntil" | "pro"> & {
       username?: string;
       website?: string;
       avatarUrl: string;
       avatarInvertDark?: true;
       agent?: true;
+      pro?: true;
       adminsOnly?: true;
       pausedUntil?: string;
     }
@@ -79,7 +80,7 @@ export async function directoryOf<Entry extends DirectoryEntry>(
   const tokenOf = await avatarTokens(secret);
   const now = Date.now();
   return Promise.all(
-    entries.map(async ({ updatedAt, avatarInvertDark, agent, keptFor, username, website, pausedUntil, ...user }) => {
+    entries.map(async ({ updatedAt, avatarInvertDark, agent, keptFor, username, website, pausedUntil, pro, ...user }) => {
       let token = tokens.get(user.id);
       if (token === undefined) tokens.set(user.id, (token = await tokenOf(user.id)));
       return {
@@ -89,6 +90,7 @@ export async function directoryOf<Entry extends DirectoryEntry>(
         avatarUrl: avatarPath(user.id, token, updatedAt),
         ...(avatarInvertDark && { avatarInvertDark: true as const }),
         ...(agent && { agent }),
+        ...(pro && { pro: true as const }),
         ...(keptFor !== null && { adminsOnly: true as const }),
         ...(user.status === "active" && pausedUntil !== null && Date.parse(pausedUntil) > now && { pausedUntil }),
       };

@@ -1,0 +1,29 @@
+name: Fork CI
+
+# Scalpels' fork of Ember: Ember's own CI runs only in NYLLON-SOFTWARE/ember, so this runs its checks
+# (AGENTS.md: typecheck, test and build) on this fork's pull requests, the upstream syncs among them, and
+# on main. It lives in a file of its own so that syncing with upstream never conflicts on it.
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    if: github.repository == 'artisan-build/ember-fork'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - uses: pnpm/action-setup@v5
+      - uses: actions/setup-node@v6
+        with:
+          node-version: 22
+          cache: pnpm
+      - run: pnpm install --frozen-lockfile
+      - run: pnpm typecheck
+      - run: pnpm test
+      - run: pnpm build
