@@ -296,7 +296,7 @@ test.describe("Sign in with a code Ember emails", () => {
 
   /** Signs in with `code` on the card's step that asks for it. */
   async function signInWithCode(page: Page, code: string): Promise<void> {
-    await page.getByRole("textbox", { name: "Code" }).fill(code);
+    await page.getByRole("textbox", { name: "Sign-in code" }).fill(code);
     await page.getByRole("button", { name: "Sign in", exact: true }).click();
   }
 
@@ -339,7 +339,7 @@ test.describe("Sign in with a code Ember emails", () => {
     // The step asks for the code still once the page loads again, as a phone's may after a trip to the email.
     await page.reload();
     await expect(page.getByRole("heading", { level: 1 })).toHaveText("Check your email");
-    await expect(page.getByText(`If a Memberful account has ${member.email}, Ember emailed it a code`)).toBeVisible();
+    await expect(page.getByText(`Check ${member.email} for an 8-digit code`)).toBeVisible();
     await signInWithCode(page, code === "00000000" ? "11111111" : "00000000");
     await expect(page.getByRole("alert")).toHaveText(PASSWORD_RESET_CODE_WRONG);
     await signInWithCode(page, code);
@@ -453,11 +453,11 @@ test.describe("Sign in with a code Ember emails", () => {
     await page.goto("/");
     await page.getByLabel("Email address").fill(joiner.emailAddress);
     await signInWithCode(page, await askForCode(page, joiner.emailAddress));
-    await expect(page.getByRole("alert")).toHaveText(MEMBERFUL_SIGN_IN_PROBLEMS.taken);
+    await expect(page.getByRole("status")).toHaveText(/Your code worked/);
     await expect(page.getByLabel("Email address")).toHaveValue(joiner.emailAddress);
     await page.getByLabel("Password").fill(joiner.password);
     await page.getByRole("button", { name: "Sign in", exact: true }).click();
-    await expect(page.getByText("This workspace now uses Memberful. Connect your Memberful account to keep signing in.")).toBeVisible();
+    await expect(page.getByText(/Your Ember password worked. Connect your Memberful account to finish signing in/)).toBeVisible();
   });
 });
 
@@ -553,11 +553,11 @@ test.describe("Connect Memberful", () => {
     await useOwnAddress(page);
     await page.goto("/users/me/profile");
     await signInWithMemberful(page, member);
-    await expect(page.getByRole("alert")).toHaveText(MEMBERFUL_SIGN_IN_PROBLEMS.taken);
-    await page.getByLabel("Email address").fill(joiner.emailAddress);
+    await expect(page.getByRole("status")).toHaveText(MEMBERFUL_SIGN_IN_PROBLEMS.taken);
+    await expect(page.getByLabel("Email address")).toHaveValue(joiner.emailAddress);
     await page.getByLabel("Password").fill(joiner.password);
     await page.getByRole("button", { name: "Sign in", exact: true }).click();
-    await expect(page.getByText("This workspace now uses Memberful. Connect your Memberful account to keep signing in.")).toBeVisible();
+    await expect(page.getByText(/Your Ember password worked. Connect your Memberful account to finish signing in/)).toBeVisible();
     await page.getByRole("link", { name: "Connect Memberful" }).click();
     await signInThereAs(page, member);
 

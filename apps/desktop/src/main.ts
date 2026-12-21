@@ -7,7 +7,7 @@ import { AddSiteWindow } from "./add-site-window.ts";
 import { AppBadge } from "./app-badge.ts";
 import { followAppearance } from "./app-icon.ts";
 import { registerPagesScheme } from "./app-pages.ts";
-import { AppUpdates, updatesItself } from "./app-updates.ts";
+import { AppUpdates, updateMode } from "./app-updates.ts";
 import { ErrorReports, errorReportsKey } from "./error-reports.ts";
 import { applicationMenu } from "./menu.ts";
 import { SHOW_ADD_SITE } from "./server-bar.ts";
@@ -54,8 +54,10 @@ function start(): void {
     if (site) windows.show(site, path);
   });
   const badge = new AppBadge();
-  const updates = updatesItself() ? new AppUpdates(electronUpdater.autoUpdater) : null;
-  if (updates && errorReports) electronUpdater.autoUpdater.on("error", (error) => errorReports.report(error, "update"));
+  const mode = updateMode();
+  const updater = mode === "install" ? electronUpdater.autoUpdater : null;
+  const updates = mode === null ? null : new AppUpdates(updater);
+  if (updater && errorReports) updater.on("error", (error) => errorReports.report(error, "update"));
   // A Mac's app keeps running in the Dock instead.
   const tray = process.platform === "darwin" ? null : new AppTray({ showApp, showSite: (site) => windows.show(site), addSite: () => addSiteWindow.show() });
 
