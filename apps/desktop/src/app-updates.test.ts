@@ -20,11 +20,15 @@ const electron = await vi.hoisted(async () => {
     show() {
       this.shown = true;
     }
+    close() {
+      this.shown = false;
+    }
   }
   const electron = {
     FakeNotification,
     notifications: [] as InstanceType<typeof FakeNotification>[],
-    app: { isPackaged: true, getVersion: () => "0.2.0" },
+    app: { isPackaged: true, getVersion: () => "0.2.0", runningUnderARM64Translation: false },
+    openExternal: vi.fn(async (_url: string) => {}),
     /** The message boxes shown, and the button the person picks in each. */
     boxes: [] as { type: string; message: string; detail: string; buttons: string[] }[],
     picked: 0,
@@ -34,6 +38,7 @@ const electron = await vi.hoisted(async () => {
 
 vi.mock("electron", () => ({
   app: electron.app,
+  shell: { openExternal: electron.openExternal },
   Notification: electron.FakeNotification,
   dialog: {
     showMessageBox: async (options: (typeof electron.boxes)[number]) => {
@@ -43,7 +48,7 @@ vi.mock("electron", () => ({
   },
 }));
 
-const { AppUpdates, updatesItself } = await import("./app-updates.ts");
+const { AppUpdates, updateMode } = await import("./app-updates.ts");
 
 /** electron-updater's updater, which says what it finds as it's told to here. */
 function fakeUpdater() {
@@ -62,12 +67,15 @@ beforeEach(() => {
   electron.notifications.length = 0;
   electron.boxes.length = 0;
   electron.picked = 0;
+  electron.openExternal.mockClear();
   updater = fakeUpdater();
   updates = new AppUpdates(updater as unknown as Updater);
 });
 
 afterEach(() => {
   vi.useRealTimers();
+  vi.unstubAllGlobals();
+  vi.restoreAllMocks();
 });
 
 /** What the item in the app's menu says, and whether it can be clicked. */
@@ -217,7 +225,90 @@ describe("AppUpdates", () => {
   });
 });
 
-describe("updatesItself", () => {
+describe("packaged betas without an installation feed", () => {
+  const check = vi.fn<typeof fetch>();
+  const release = (version: string) => new Response(`version: ${version}\nfiles:\n  - url: https://example.com/untrusted\n`);
+
+  beforeEach(() => {
+    updates = new AppUpdates(null);
+    check.mockReset();
+    vi.stubGlobal("fetch", check);
+  });
+
+  it("checks after 30 seconds and every four hours, announcing each new version once without installing it", async () => {
+    vi.useFakeTimers();
+    check.mockResolvedValueOnce(release("0.10.0")).mockResolvedValueOnce(release("0.10.0")).mockResolvedValueOnce(release("1.0.0"));
+    updates.start();
+    await vi.advanceTimersByTimeAsync(29_999);
+    expect(check).not.toHaveBeenCalled();
+    await vi.advanceTimersByTimeAsync(1);
+    expect(check).toHaveBeenCalledWith("https://update.nyllon.com/ember/mac/latest-mac.yml", expect.objectContaining({ redirect: "error" }));
+    expect(electron.notifications[0]?.shown).toBe(true);
+    await vi.advanceTimersByTimeAsync(8 * 60 * 60_000);
+    expect(check).toHaveBeenCalledTimes(3);
+    expect(electron.notifications.map(({ options }) => options.title)).toEqual(["Ember 0.10.0 beta is available", "Ember 1.0.0 is available"]);
+    expect(electron.notifications.map((notification) => notification.shown)).toEqual([false, true]);
+    expect(electron.boxes).toEqual([]);
+    expect(electron.openExternal).not.toHaveBeenCalled();
+    electron.picked = 1;
+    electron.notifications[1]!.emit("click");
+    expect(electron.boxes[0]?.message).toBe("Ember 1.0.0 is available");
+    expect(item().label).toBe("Check for Updates…");
+  });
+
+  it("offers only the appropriate official link and waits for a click", async () => {
+    check.mockResolvedValueOnce(release("0.3.0")).mockResolvedValueOnce(release("0.3.0"));
+    electron.picked = 1;
+    updates.lookByHand();
+    updates.lookByHand();
+    expect(item()).toEqual({ label: "Checking for Updates…", enabled: false });
+    await settle();
+    expect(check).toHaveBeenCalledTimes(1);
+    expect(electron.boxes[0]?.message).toBe("Ember 0.3.0 beta is available");
+    expect(electron.openExternal).not.toHaveBeenCalled();
+    electron.picked = 0;
+    updates.lookByHand();
+    await settle();
+    const url = process.platform === "darwin"
+      ? `https://update.nyllon.com/ember/mac/Ember-mac-${process.arch}.dmg`
+      : "https://github.com/NYLLON-SOFTWARE/ember/actions/workflows/desktop.yml?query=branch%3Amain";
+    expect(electron.openExternal).toHaveBeenCalledExactlyOnceWith(url);
+  });
+
+  it("keeps checking after an outage and only opens the download prompt when the notification is clicked", async () => {
+    vi.useFakeTimers();
+    check.mockRejectedValueOnce(new Error("offline")).mockResolvedValueOnce(release("0.3.0"));
+    updates.start();
+    await vi.advanceTimersByTimeAsync(30_000);
+    expect(electron.boxes).toEqual([]);
+    expect(item().enabled).toBe(true);
+    await vi.advanceTimersByTimeAsync(4 * 60 * 60_000);
+    electron.picked = 1;
+    electron.notifications[0]!.emit("click");
+    expect(electron.boxes[0]?.message).toBe("Ember 0.3.0 beta is available");
+    expect(electron.openExternal).not.toHaveBeenCalled();
+  });
+
+  it.each(["0.1.9", "0.2.0"])("doesn't offer an older or equal version (%s)", async (version) => {
+    check.mockResolvedValueOnce(release(version));
+    updates.lookByHand();
+    await settle();
+    expect(electron.boxes[0]?.message).toBe("Ember is up to date");
+    expect(electron.notifications).toEqual([]);
+  });
+
+  it("reports an unreadable feed only on request and keeps the menu usable", async () => {
+    check.mockResolvedValueOnce(new Response("offline", { status: 503 })).mockResolvedValueOnce(release("bad"));
+    for (let n = 0; n < 2; n++) {
+      updates.lookByHand();
+      await settle();
+      expect(electron.boxes[n]).toMatchObject({ type: "warning", message: "Ember couldn't check for updates" });
+      expect(item().enabled).toBe(true);
+    }
+  });
+});
+
+describe("updateMode", () => {
   const resources = fs.mkdtempSync(path.join(os.tmpdir(), "ember-resources-"));
   const original = (process as { resourcesPath?: string }).resourcesPath;
 
@@ -232,18 +323,24 @@ describe("updatesItself", () => {
     fs.rmSync(path.join(resources, "app-update.yml"), { force: true });
   });
 
-  it("is true of a packaged app with a feed to update from", () => {
+  it("keeps packaged betas on their own installation feed when present", () => {
     fs.writeFileSync(path.join(resources, "app-update.yml"), "provider: generic\nurl: https://downloads.example.com/ember/mac\n");
-    expect(updatesItself()).toBe(true);
+    expect(updateMode()).toBe("install");
   });
 
-  it("isn't of a package without one, as builds to try a change are", () => {
-    expect(updatesItself()).toBe(false);
+  it("checks for updates in a packaged beta without a feed", () => {
+    expect(updateMode()).toBe("check");
   });
 
-  it("isn't of the app as it runs from its folder", () => {
-    fs.writeFileSync(path.join(resources, "app-update.yml"), "provider: generic\n");
+  it("leaves stable builds without a feed alone", () => {
+    vi.spyOn(electron.app, "getVersion").mockReturnValue("1.0.0");
+    expect(updateMode()).toBeNull();
+  });
+
+  it("never contacts the feed when running from source", () => {
     electron.app.isPackaged = false;
-    expect(updatesItself()).toBe(false);
+    expect(updateMode()).toBeNull();
+    fs.writeFileSync(path.join(resources, "app-update.yml"), "provider: generic\n");
+    expect(updateMode()).toBeNull();
   });
 });
