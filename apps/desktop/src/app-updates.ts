@@ -132,6 +132,8 @@ export class AppUpdates {
         return;
       }
       if (!asked && version === this.#announced) return;
+      this.#notification?.close();
+      this.#notification = null;
       this.#announced = version;
       if (asked) return void offerDownload(version);
       if (!Notification.isSupported()) return;

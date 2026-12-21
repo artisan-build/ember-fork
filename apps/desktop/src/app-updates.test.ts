@@ -20,6 +20,9 @@ const electron = await vi.hoisted(async () => {
     show() {
       this.shown = true;
     }
+    close() {
+      this.shown = false;
+    }
   }
   const electron = {
     FakeNotification,
@@ -244,8 +247,12 @@ describe("packaged betas without an installation feed", () => {
     await vi.advanceTimersByTimeAsync(8 * 60 * 60_000);
     expect(check).toHaveBeenCalledTimes(3);
     expect(electron.notifications.map(({ options }) => options.title)).toEqual(["Ember 0.10.0 beta is available", "Ember 1.0.0 is available"]);
+    expect(electron.notifications.map((notification) => notification.shown)).toEqual([false, true]);
     expect(electron.boxes).toEqual([]);
     expect(electron.openExternal).not.toHaveBeenCalled();
+    electron.picked = 1;
+    electron.notifications[1]!.emit("click");
+    expect(electron.boxes[0]?.message).toBe("Ember 1.0.0 is available");
     expect(item().label).toBe("Check for Updates…");
   });
 
