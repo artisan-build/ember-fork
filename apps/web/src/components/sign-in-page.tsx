@@ -28,7 +28,7 @@ import { Input } from "@/components/ui/input";
 import { useTitle } from "@/hooks/use-title";
 import { ApiError, signIn } from "@/lib/api";
 import { forgetJoiningProblem, joiningProblemOnArrival } from "@/lib/joining";
-import { forgetMemberfulOutcome, memberfulOutcomeOnArrival } from "@/lib/memberful";
+import { forgetMemberfulOutcome, keepMemberfulMatch, memberfulMatchOnArrival, memberfulOutcomeOnArrival } from "@/lib/memberful";
 import { returnPath } from "@/lib/return-path";
 import { forgetSsoOutcome, ssoOutcomeOnArrival } from "@/lib/sso";
 
@@ -122,20 +122,23 @@ export function SignInPage({ workspace, onSignedIn }: { workspace: SignedOutWork
   // What the card asks for in place of a password while Memberful or single sign-on is the only way in: a code, while Memberful alone is and Ember emails them.
   const away: Way = membersOnly && !ssoOnly && codes ? "code" : "elsewhere";
   const [arrival] = useState(problemOnArrival);
+  const [addressOnArrival] = useState(() => new URLSearchParams(location.search).get("email_address") ?? "");
+  /** What the card said as it asked for the password that connects Memberful, if the browser loaded it again since. */
+  const [match] = useState(() => (arrival ? null : memberfulMatchOnArrival()));
   const [asGuest, setAsGuest] = useState(false);
   /** The address Ember was asked to email a code to, which the card then asks for, or null to ask for an address. */
-  const [codeAsked, setCodeAsked] = useState(() => (codes && !arrival?.taken ? memberfulCodeAskedOnArrival() : null));
+  const [codeAsked, setCodeAsked] = useState(() => (codes && !arrival?.taken && !match ? memberfulCodeAskedOnArrival() : null));
   // The card asks for a code Ember was asked to email still, and someone whose email address elsewhere is someone's here, or whose link asked for it, for a password.
   const [way, setWay] = useState<Way>(() =>
-    codeAsked !== null ? "code" : !(membersOnly || ssoOnly) || arrival?.taken || passwordWayOnArrival() ? "password" : away,
+    codeAsked !== null ? "code" : !(membersOnly || ssoOnly) || arrival?.taken || match || passwordWayOnArrival() ? "password" : away,
   );
-  const [emailAddress, setEmailAddress] = useState(() => codeAsked ?? new URLSearchParams(location.search).get("email_address") ?? "");
+  const [emailAddress, setEmailAddress] = useState(() => codeAsked ?? match?.emailAddress ?? addressOnArrival);
   const [busy, setBusy] = useState(false);
   const [shaking, setShaking] = useState(false);
   const [problem, setProblem] = useState<string | null>(() => (arrival && !arrival.taken ? arrival.text : joiningProblemOnArrival()));
   const [refusal, setRefusal] = useState<string | null>(() => (arrival?.taken === "sso" ? arrival.text : null));
   // A valid code or Memberful return can require a password, which connects the two, without anything having gone wrong.
-  const [confirmation, setConfirmation] = useState<string | null>(() => (arrival?.taken === "memberful" ? arrival.text : null));
+  const [confirmation, setConfirmation] = useState<string | null>(() => (arrival?.taken === "memberful" ? arrival.text : (match?.text ?? null)));
   const [connections, setConnections] = useState<Connection[] | null>(null);
   const connectingMemberful = connections?.length === 1 && connections[0]?.memberful;
   const passwordInput = useRef<HTMLInputElement>(null);
@@ -146,8 +149,9 @@ export function SignInPage({ workspace, onSignedIn }: { workspace: SignedOutWork
     forgetSsoOutcome();
     forgetJoiningProblem();
     if (arrival?.taken && memberfulCodeAskedOnArrival() !== null) keepMemberfulCodeAsked(null);
+    if (arrival?.taken === "memberful") keepMemberfulMatch({ emailAddress: addressOnArrival, text: arrival.text });
     forgetQueryParams(...(arrival?.taken ? [SIGN_IN_WAY_PARAM, "email_address"] : [SIGN_IN_WAY_PARAM]));
-  }, [arrival]);
+  }, [arrival, addressOnArrival]);
 
   function connect(asked: Connection[]) {
     setBusy(false);
@@ -162,11 +166,24 @@ export function SignInPage({ workspace, onSignedIn }: { workspace: SignedOutWork
     if (address !== null) setEmailAddress(address);
   }
 
+  /** Says the password for `address` connects Memberful, as `text` puts it, on a reload too, once a right code asks for one. */
+  function askToConnect(address: string, text: string) {
+    keepMemberfulMatch({ emailAddress: address, text });
+    setConfirmation(text);
+  }
+
+  /** Forgets that the password would connect Memberful, as when it's for another address. */
+  function forgetConnecting() {
+    if (confirmation === null) return;
+    keepMemberfulMatch(null);
+    setConfirmation(null);
+  }
+
   /** Asks for `next` in place of what the card asks for now, forgetting what went wrong on the last try. */
   function switchTo(next: Way) {
     setProblem(null);
     setRefusal(null);
-    setConfirmation(null);
+    forgetConnecting();
     setWay(next);
   }
 
@@ -184,6 +201,7 @@ export function SignInPage({ workspace, onSignedIn }: { workspace: SignedOutWork
         ...(confirmation !== null && { connectMemberful: true }),
       });
       if ("memberfulConnection" in answer || "ssoConnection" in answer) return connect(connectionsOf(answer, ssoName));
+      if (confirmation !== null) keepMemberfulMatch(null);
       onSignedIn(answer);
     } catch (error) {
       setBusy(false);
@@ -266,7 +284,7 @@ export function SignInPage({ workspace, onSignedIn }: { workspace: SignedOutWork
             onTaken={() => {
               changeCodeAsked(null);
               switchTo("password");
-              setConfirmation("Your code worked. An account here already uses this email. Enter your Ember password once to connect Memberful to it.");
+              askToConnect(codeAsked, "Your code worked. An account here already uses this email. Enter your Ember password once to connect Memberful to it.");
             }}
             onBusy={setBusy}
             onProblem={setProblem}
@@ -302,7 +320,7 @@ export function SignInPage({ workspace, onSignedIn }: { workspace: SignedOutWork
                     placeholder="Enter your email address"
                     value={emailAddress}
                     onChange={(event) => {
-                      setConfirmation(null);
+                      forgetConnecting();
                       setEmailAddress(event.target.value);
                     }}
                     className={FIELD_INPUT}

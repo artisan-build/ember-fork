@@ -30,7 +30,7 @@ import { evictDurableObject, runInDurableObject } from "cloudflare:test";
 import { afterEach, beforeEach, describe, expect, it, onTestFinished, vi } from "vitest";
 import type { Env } from "../src/env";
 import type { Workspace } from "../src/workspace";
-import { api, apiWith, cookieOf, countAddressesToEmail, freshDeploy, shown, signIn, withWorkspaceEnv, workspaceSql, workspaceStub, type Session } from "./support";
+import { api, apiWith, cookieOf, countAddressesToEmail, freshDeploy, pbkdf2Digest, shown, signIn, withWorkspaceEnv, workspaceSql, workspaceStub, type Session } from "./support";
 
 const ada = { name: "Ada Lovelace", emailAddress: "ada@example.com", password: "analytical engine" };
 
@@ -795,6 +795,32 @@ describe("Sign in with a code Ember emails a Memberful member", () => {
       expect((await signedInAs(signedIn)).id).toBe(member.user.id);
       const next = await signInWith(katherine.email, await codeFor(katherine.email!));
       expect((await signedInAs(next)).id).toBe(member.user.id);
+    });
+
+    it("connects an account whose address was typed in another case than it and Memberful have it in", async () => {
+      const administrator = await setUp();
+      fakeMemberful([{ ...dorothy, email: ada.emailAddress }]);
+      const typed = ada.emailAddress.toUpperCase();
+      const taken = await signInWith(typed, await codeFor(typed));
+      await expectTaken(taken.clone() as Response);
+      const signedIn = await passwordAfter(taken, { ...ada, emailAddress: typed });
+      expect((await signedInAs(signedIn)).id).toBe(administrator.user.id);
+      expect(await workspaceSql("SELECT subject, user_id FROM identities")).toEqual([{ subject: dorothy.id, user_id: administrator.user.id }]);
+      // Signing in with a password alone goes by the address exactly, as ever.
+      expect((await passwordAfter(taken, { ...ada, emailAddress: typed }, { connectMemberful: false })).status).toBe(401);
+    });
+
+    it("keeps a new digest of a password from before scrypt as it connects an account, as any sign-in with it does", async () => {
+      const administrator = await setUp();
+      await workspaceSql("UPDATE users SET password_digest = ? WHERE id = ?", await pbkdf2Digest(ada.password), administrator.user.id);
+      fakeMemberful([{ ...dorothy, email: ada.emailAddress }]);
+      const taken = await signInWith(ada.emailAddress, await codeFor(ada.emailAddress));
+      expect((await passwordAfter(taken, ada)).status).toBe(201);
+      expect(await count("identities")).toBe(1);
+      expect(await workspaceSql("SELECT password_digest FROM users WHERE id = ?", administrator.user.id)).toEqual([
+        { password_digest: expect.stringMatching(/^\$scrypt\$ln=15,r=8,p=3\$/) },
+      ]);
+      expect((await passwordAfter(taken, ada)).status).toBe(201);
     });
 
     it("connects nothing without the right password, the page asking, or the address the code proved, nor after ten minutes", async () => {

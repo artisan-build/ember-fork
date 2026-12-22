@@ -300,6 +300,7 @@ async function signIn(request: Request, env: Env): Promise<Response> {
  * `returnTo` signed in, until they have one connected, and hears 403 once they have. When they've just
  * signed in to a Memberful account with this email address, and the page says the password connects it,
  * `connectMemberful`, it does as it signs them in, whoever they are, or signs them in as ever when it can't.
+ * The password is then that of whoever has the address as the match writes it (`memberfulMatchFor`).
  */
 async function signInWithPassword({ emailAddress, password, returnTo, connectMemberful: connects }: Record<string, unknown>, request: Request, env: Env): Promise<Response> {
   // A blank password is refused before any lookup, and so is one longer than the form sends, which
@@ -312,7 +313,9 @@ async function signInWithPassword({ emailAddress, password, returnTo, connectMem
     password !== "" &&
     !isPasswordTooLong(password);
   const ip = clientIpOf(request, env) ?? "unknown";
-  const found = await workspace(env).beginSignIn(ip, given ? emailAddress : null);
+  const match = given && connects === true ? await memberfulMatchFor(request, env, emailAddress) : null;
+  const address = given ? (match?.emailAddress ?? emailAddress) : null;
+  const found = await workspace(env).beginSignIn(ip, address);
   if (found === "limited") return problem(429, SIGN_IN_LIMITED);
   if (!given) return problem(401, SIGN_IN_REJECTED);
 
@@ -320,9 +323,8 @@ async function signInWithPassword({ emailAddress, password, returnTo, connectMem
   const token = newSessionToken();
   const digest = await tokenDigest(token, env.SESSION_SECRET);
   const client = clientOf(request, env);
-  const match = connects === true && found && matches ? await memberfulMatchFor(request, env, emailAddress) : null;
-  if (match && found) {
-    const connected = await workspace(env).connectMemberfulMatch(match, found, digest, client);
+  if (match && found && matches) {
+    const connected = await workspace(env).connectMemberfulMatch(match, found, rehash, digest, client);
     if (typeof connected !== "string") return withCookies(signedIn(request, connected, token), expiredMemberfulMatchCookie(request));
     console.warn(`Connecting a Memberful account as someone signed in with their password refused: ${connected}`);
   }
@@ -330,8 +332,8 @@ async function signInWithPassword({ emailAddress, password, returnTo, connectMem
   // Two sign-ins with the same password can arrive together while its digest is one from before
   // scrypt: the first keeps a new digest, and the second finds the one it checked gone. Its password
   // is checked against the digest kept now, which a reset meanwhile would have left unlike it.
-  if (!user && found && matches && rehash !== null && given) {
-    const kept = await workspace(env).passwordKept(emailAddress);
+  if (!user && found && matches && rehash !== null && address !== null) {
+    const kept = await workspace(env).passwordKept(address);
     if (kept && (await passwordHasher(env).verify(password, kept.passwordDigest)).matches) {
       user = await workspace(env).startSession(kept.userId, kept.passwordDigest, null, digest, client);
     }

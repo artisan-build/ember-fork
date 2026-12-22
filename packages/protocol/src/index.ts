@@ -1663,6 +1663,9 @@ export interface PasswordSignIn {
   connectMemberful?: boolean;
 }
 
+/** How many minutes a browser keeps the Memberful account it just signed in to for a password to connect (`PasswordSignIn.connectMemberful`). */
+export const MEMBERFUL_MATCH_MINUTES = 10;
+
 /** Signing in with a sign-in link (`POST /api/session/transfers`): its id, which the link's address keeps out of every request's. */
 export interface LinkSignIn {
   transferId: string;

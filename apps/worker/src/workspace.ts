@@ -3572,17 +3572,26 @@ export class Workspace extends DurableObject<Env> {
    * Connects the Memberful account `match` has, which someone signed in to and was asked for a password
    * here since the person `connecting` is for has its address, once that password has checked out on the
    * same browser, and signs them in with the session their cookie's token opens, as connecting one from
-   * their profile does (`connectElsewhere`), administrators too. It goes by whether Memberful is on, not
-   * whether it's members only, as connecting by a proven address does (`linkVerifiedEmail`): "off" while
-   * it isn't.
+   * their profile does (`connectElsewhere`), administrators too, keeping `rehash`, a digest made now of that
+   * password, in its digest's place when there is one, as signing in with it does (`startSession`). It
+   * goes by whether Memberful is on, not whether it's members only, as connecting by a proven address
+   * does (`linkVerifiedEmail`): "off" while it isn't.
    */
-  async connectMemberfulMatch({ site, readAt, ...account }: MemberfulMatch, connecting: Connecting, tokenDigest: string, client: Client): Promise<Me | "connected" | MemberfulRefusal> {
+  async connectMemberfulMatch(
+    { site, readAt, ...account }: MemberfulMatch,
+    connecting: Connecting,
+    rehash: string | null,
+    tokenDigest: string,
+    client: Client,
+  ): Promise<Me | "connected" | MemberfulRefusal> {
     // They're here already, so nothing is made of its name, and only a member with an active membership is asked for a password.
     const member = { ...account, names: [], subscribed: true };
     return this.closingSockets(async () => {
       const joinable = await this.joinableAccount();
       if (!rulesOf(joinable, "memberful").joins) return "off";
-      return this.connectAccount(joinable, "memberful", site, member, readAt, connecting, tokenDigest, client, NOTHING_KEPT);
+      const connected = await this.connectAccount(joinable, "memberful", site, member, readAt, connecting, tokenDigest, client, NOTHING_KEPT);
+      if (typeof connected !== "string" && rehash !== null) await this.store.rehashPassword(connecting.userId, connecting.passwordDigest, rehash);
+      return connected;
     });
   }
 
