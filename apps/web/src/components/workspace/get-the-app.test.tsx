@@ -121,7 +121,7 @@ describe("Get the App", () => {
     expect(address).toHaveFocus();
     expect(address).toHaveAccessibleDescription("When Ember opens, enter this address.");
     await user.click(address);
-    expect(writeText).toHaveBeenCalledExactlyOnceWith(location.host);
+    expect(writeText).toHaveBeenCalledExactlyOnceWith(location.origin);
     await waitFor(() => expect(address).toHaveClass("text-positive"));
 
     // The other chip's app is a link of its own: the browser may follow the one clicked only now, after the page changed.
@@ -138,11 +138,25 @@ describe("Get the App", () => {
     expect(card()).not.toBeInTheDocument();
   });
 
+  it("still has Intel's app to offer where the browser says it's an Intel Mac only once they've got the other", async () => {
+    let answer!: (said: { architecture: string }) => void;
+    inAMacBrowser({ chip: () => new Promise((resolve) => (answer = resolve)) });
+    const { user } = openEmber();
+    await user.click(getTheApp());
+    expect(followed).toEqual([APPLE]);
+    await act(async () => answer({ architecture: "x86" }));
+    expect(intelLink()).toHaveAttribute("href", INTEL);
+  });
+
   it("gives Ember's custom domain as the address in a tab still at another", async () => {
     inAMacBrowser();
     const { user } = openEmber({ customDomain: "chat.example.com" });
+    const writeText = vi.spyOn(navigator.clipboard, "writeText").mockResolvedValue();
     await user.click(getTheApp());
-    expect(screen.getByRole("button", { name: "Copy chat.example.com" })).toHaveTextContent("chat.example.com");
+    const address = screen.getByRole("button", { name: "Copy chat.example.com" });
+    expect(address).toHaveTextContent("chat.example.com");
+    await user.click(address);
+    expect(writeText).toHaveBeenCalledExactlyOnceWith(`${location.protocol}//chat.example.com`);
   });
 
   it("can be dismissed with the address on it", async () => {

@@ -47,12 +47,12 @@ test.describe("Get the App", () => {
     await expect.poll(() => asked).toEqual([{ file: "Ember-mac-arm64.dmg", from: undefined }]);
     await expect(ada.page).toHaveURL(room);
 
-    const { host } = new URL(baseURL!);
+    const { host, origin } = new URL(baseURL!);
     await expect(offer(ada.page)).toContainText("When Ember opens, enter this address.");
     await expect(offer(ada.page).getByRole("button", { name: `Copy ${host}` })).toBeFocused();
     await allowClipboard(ada.page.context());
     await ada.page.keyboard.press("Enter");
-    await expect.poll(() => ada.page.evaluate(() => navigator.clipboard.readText())).toBe(host);
+    await expect.poll(() => ada.page.evaluate(() => navigator.clipboard.readText())).toBe(origin);
     await offer(ada.page).getByRole("link", { name: "Intel Mac? Get this one instead" }).click();
     await expect.poll(() => asked.slice(1)).toEqual([{ file: "Ember-mac-x64.dmg", from: undefined }]);
 

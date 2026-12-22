@@ -67,7 +67,15 @@ interface CardProps {
 function MacAppCard({ workspaceName, getting, onGet, onDismiss }: CardProps) {
   const id = useId();
   const [chip, setChip] = useState<MacChip | null>(null);
-  useEffect(() => void macChip().then(setChip), []);
+  // An answer that comes once they've got the app is too late: they got Apple silicon's, so Intel's still has to be offered.
+  useEffect(() => {
+    if (getting) return;
+    let current = true;
+    void macChip().then((chip) => current && setChip(chip));
+    return () => {
+      current = false;
+    };
+  }, [getting]);
   return (
     <section
       aria-labelledby={`${id}-name`}
@@ -112,11 +120,13 @@ function MacAppCard({ workspaceName, getting, onGet, onDismiss }: CardProps) {
 
 /**
  * This server's address, to copy into the app, which takes focus from the link it replaces, and with
- * `intelToo`, the app for the other chip, for a browser that doesn't say which chip this Mac has.
+ * `intelToo`, the app for the other chip, for a browser that hadn't said which chip this Mac has.
  */
 function ServerAddress({ describedBy, intelToo }: { describedBy: string; intelToo: boolean }) {
   const { customDomain } = useAccount();
   const host = customDomain ?? location.host;
+  // Copied whole, as a browser's address bar does, since the app takes a host alone on this computer for http.
+  const address = `${location.protocol}//${host}`;
   return (
     <>
       <button
@@ -125,7 +135,7 @@ function ServerAddress({ describedBy, intelToo }: { describedBy: string; intelTo
         title="Copy"
         aria-label={`Copy ${host}`}
         aria-describedby={describedBy}
-        onClick={(event) => void copyWithSuccess(event.currentTarget, host)}
+        onClick={(event) => void copyWithSuccess(event.currentTarget, address)}
         className="mt-2.5 flex min-h-8 w-full cursor-pointer items-center justify-between gap-2 rounded-md border px-2.5 py-1 text-start leading-[22px] font-bold hover:bg-hover"
       >
         <span className="min-w-0 wrap-anywhere">{host}</span>
