@@ -25,7 +25,8 @@ import {
   type MemberfulKeys,
   type MemberfulSetup,
 } from "./memberful-api";
-import { formAnswer, home } from "./pages";
+import { memberfulMatchCookie } from "./memberful-match";
+import { formAnswer, home, withCookies } from "./pages";
 import { urlOf } from "./request-url";
 import { isToken } from "./secrets";
 import { MEMBERFUL_ROUND_TRIP_MS, workspace } from "./workspace";
@@ -41,6 +42,8 @@ import { NOTHING_KEPT } from "./workspace-store";
 // password. While it's members only, someone who has an account here already connects their Memberful
 // account to it the same way, once their password has checked out, from their profile, or as they sign
 // in: the Workspace keeps the state's digest for the callback, which connects the account to theirs.
+// Someone here with the Memberful account's address, who signs in with Memberful before connecting it, is
+// asked for their password then, which connects it (memberful-match.ts).
 //
 // The keys are the deployment's secrets, `MEMBERFUL_URL` and the rest, which take the place of any
 // others, or else the ones an administrator gives Ember in Set up Memberful, which the Workspace keeps
@@ -197,7 +200,11 @@ async function signedInWithMemberful(request: Request, env: Env): Promise<Respon
   if (user === "joined") return redirect(new URL(welcomePath(kept.returnPath), request.url).href, sessionCookie(request, token));
   if (typeof user === "string") {
     console.warn(`${connecting === null ? "Signing in" : "Connecting an account"} with Memberful refused: ${user}`);
-    return back(user, connecting === null && user === "taken" ? member.emailAddress : null);
+    if (user !== "taken" || member.emailAddress === null) return back(user);
+    const answer = back(user, member.emailAddress);
+    // Signed in as someone else, the browser goes back to its page, which asks for no password.
+    if (signedIn) return answer;
+    return withCookies(answer, await memberfulMatchCookie(request, env, { site: keys.site, id: member.id, fullName: member.fullName, emailAddress: member.emailAddress, readAt: begunAt }));
   }
   return redirect(new URL(kept.returnPath, request.url).href, sessionCookie(request, token));
 }

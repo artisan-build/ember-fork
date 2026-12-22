@@ -5586,6 +5586,11 @@ export class WorkspaceStore {
     return row ? storedSession(row) : null;
   }
 
+  /** Keeps `rehash`, a digest made now of the password `passwordDigest` is the digest of, in its place, unless it has changed since. */
+  async rehashPassword(userId: UserId, passwordDigest: string, rehash: string): Promise<void> {
+    await this.db.run(REHASH_PASSWORD, rehash, userId, passwordDigest);
+  }
+
   /**
    * Starts a session for someone who opened a sign-in link for them that the session `shownBy` showed
    * at `shownAt`, unless they're no longer active, or are a guest while `guests` says guests can't stay
