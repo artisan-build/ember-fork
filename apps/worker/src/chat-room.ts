@@ -964,7 +964,9 @@ export class ChatRoom extends DurableObject<Env> {
       const store = this.storeFor(roomId);
       const inThread = threadId === undefined ? undefined : await this.inThread(store, threadId, false);
       if (inThread === null) return MESSAGE_GONE;
-      const previewed = preview && (await this.prepare(`${markup}${previewAttachment(preview)}`));
+      // The tool checked the message's length, but not with the preview, which can take it past what a message holds.
+      const withPreview = preview && `${markup}${previewAttachment(preview)}`;
+      const previewed = withPreview && withPreview.length <= MAX_MESSAGE_HTML_LENGTH ? await this.prepare(withPreview) : null;
       const body = previewed && typeof previewed !== "string" ? previewed : await this.prepare(markup);
       if (typeof body === "string") return body;
       return this.create(store, user, crypto.randomUUID(), body, new Date().toISOString(), { kind: "reply", inThread });
