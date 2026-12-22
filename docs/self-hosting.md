@@ -515,18 +515,20 @@ Secret, since a deploy takes away plain text ones. `pnpm run deploy` uploads the
 environment has them, so the Preview workflow passes the corresponding `DEPLOY_` secrets from the `preview` environment through.
 
 While it's on, the sign-in page offers Member? Sign in with Memberful under its form. Someone with an
-active subscription, or the all access pass, signs in as the person their Memberful account is
-linked to, or else joins as a new member, in every open room, and goes on from a welcome page where
-they choose their photo, name and username, which starts as their name in lowercase letters and
-numbers. Everyone else joins and signs in as before. Accounts are linked by the Memberful site and
-the member's id there, not by email address, since Memberful lets anyone register an address without
-proving it's theirs: someone new whose Memberful email address someone here has already is turned
-away, and asked to sign in with their password, unless a code Ember emailed proved the address theirs,
-below. At another address, even the same site's, every member would be someone new, so once anyone
-has signed in with Memberful, Set up Memberful keeps the site, asking only for its keys, and a
-`MEMBERFUL_URL` should keep it too. Turning Memberful off stops anyone new joining with it, but
-whoever signed in with it has no password, so they keep signing in with it, and the sign-in page
-keeps offering it, while Ember has the keys.
+active subscription, or the all access pass, signs in as the person their Memberful account is linked
+to, or else joins as a new member, in every open room, and goes on from a welcome page where they
+choose their photo, name and username, which starts as their name in lowercase letters and numbers.
+Everyone else joins and signs in as before. Accounts are linked by the Memberful site and the member's
+id there, not by email address, since Memberful lets anyone register an address without proving it's
+theirs: someone new whose Memberful email address someone here has already is asked for that person's
+password, unless a code Ember emailed proved the address theirs, below. The password signs them in and
+connects the two accounts, so it's asked for once: from then on Memberful signs them in by itself, and
+their membership counts as anyone's, Members only or not. The browser keeps the Memberful account
+meanwhile, sealed under `SESSION_SECRET`, for ten minutes. At another address, even the same site's,
+every member would be someone new, so once anyone has signed in with Memberful, Set up Memberful keeps
+the site, asking only for its keys, and a `MEMBERFUL_URL` should keep it too. Turning Memberful off
+stops anyone new joining with it, but whoever signed in with it has no password, so they keep signing
+in with it, and the sign-in page keeps offering it, while Ember has the keys.
 
 While Ember can send email, below, and has the custom app's API key, which Set up Memberful always
 has, and the deployment's secrets have as `MEMBERFUL_API_KEY`, Sign in with Memberful asks for the
@@ -546,11 +548,11 @@ Since the code proves the address is the member's, it also signs in someone here
 address theirs too, by joining with an invitation or Email domain's link, which Ember emailed to it,
 and hasn't changed it since: their Memberful account is connected to theirs, as connecting it from
 their profile does, below, so their membership counts as anyone's from then on, and they keep their
-password. Anyone else here with the address is asked for their password instead, as on Memberful's
-page: an administrator, who connects Memberful from their profile, and someone whose address nothing
-proved, such as one who joined with the join link, where anyone can type a colleague's address. Only a
-member with an active membership is connected this way, and never to an account connected to another
-member of the site already.
+password. Anyone else here with the address is asked for their password first, as on Memberful's page,
+which connects it: an administrator, whom an address alone never connects, and someone whose address
+nothing proved, such as one who joined with the join link, where anyone can type a colleague's
+address. Only a member with an active membership is connected this way, and never to an account
+connected to another member of the site already.
 
 Members only, under Memberful, keeps Ember to the site's members: the sign-in page offers Sign in
 with Memberful in place of its form, asking for a code itself while Ember emails them, Open, the join
@@ -558,13 +560,13 @@ link and signing in with just a name are off, and only administrators and the pe
 in with a password, who need no membership. Sessions people have go on, and turning it off brings the
 other ways and passwords back.
 
-While Memberful is members only, someone with an account from before connects their Memberful
-account to it with their password: from the Memberful section of their profile, or as they sign in
-with their password, which asks them to connect one until they have. Memberful sends them back
-signed in as themselves, and from then on they sign in with Memberful, and their membership counts
-as anyone's. A connection is good for one try within ten minutes, and a new password, theirs or a
-reset, forgets the ones the old one started. Administrators, and the people they invite, can connect
-one too, and sign in either way.
+While Memberful is members only, someone with an account from before connects their Memberful account
+to it with their password: from the Memberful section of their profile, or as they sign in with their
+password, which asks them to connect one until they have, unless they signed in with Memberful first,
+as above. Memberful sends them back signed in as themselves, and from then on they sign in with
+Memberful, and their membership counts as anyone's. A connection is good for one try within ten
+minutes, and a new password, theirs or a reset, forgets the ones the old one started. Administrators,
+and the people they invite, can connect one too, and sign in either way.
 
 While Ember emails codes to sign in with, above, the profile's Memberful section asks for one too:
 with their password, Email me a code emails the address their Memberful account has, their own to

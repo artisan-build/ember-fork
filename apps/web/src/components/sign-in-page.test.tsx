@@ -4,6 +4,7 @@ import {
   MAX_PASSWORD_LENGTH,
   MEMBERFUL_CODE_NO_MEMBER,
   MEMBERFUL_CODE_UNCHECKED,
+  MEMBERFUL_MATCH_MINUTES,
   MEMBERFUL_SIGN_IN_NEEDED,
   MEMBERFUL_SIGN_IN_PROBLEMS,
   PASSWORD_RESET_CODE_WRONG,
@@ -488,23 +489,74 @@ describe("Connect Memberful", () => {
     expect(screen.getByLabelText("Ember password")).toHaveFocus();
     expect(screen.getByLabelText("Ember password")).toHaveAccessibleDescription(MEMBERFUL_SIGN_IN_PROBLEMS.taken);
     expect(`${location.pathname}${location.search}${location.hash}`).toBe("/session/new?other=1#top");
-    expect(history.state).toEqual({ kept: 1, memberfulCodeAsked: null });
+    expect(history.state).toMatchObject({ kept: 1, memberfulCodeAsked: null });
     await user.click(screen.getByRole("button", { name: "Use a different email" }));
+    expect(history.state).toEqual({ kept: 1, memberfulCodeAsked: null, memberfulMatch: null });
     expect(screen.queryByText(MEMBERFUL_SIGN_IN_PROBLEMS.taken)).not.toBeInTheDocument();
     expect(screen.getByLabelText("Email address")).toHaveValue("");
     expect(screen.getByRole("link", { name: "Continue with Memberful" })).toHaveAttribute("href", "/auth/memberful");
   });
 
-  it("signs in directly when the password returns a session without promising a connection", async () => {
+  it("asks for the password to connect Memberful as it signs in", async () => {
     const onSignedIn = vi.fn();
-    respond(201, { user: ada });
+    const fetch = respond(201, { user: ada });
     history.replaceState(null, "", "/session/new?memberful=taken&email_address=ada%40example.com");
     const optional = { ...withMemberful, account: { ...withMemberful.account, memberfulSignIn: false } };
     render(<SignInPage workspace={optional} onSignedIn={onSignedIn} />, { wrapper: FlashProvider });
-    expect(screen.getByRole("status")).not.toHaveTextContent(/connect/i);
+    expect(screen.getByRole("status")).toHaveTextContent(/once to connect Memberful/);
     await userEvent.type(screen.getByLabelText("Ember password"), "correct horse{Enter}");
+    const credentials = { emailAddress: "ada@example.com", password: "correct horse", connectMemberful: true };
+    expect(fetch).toHaveBeenCalledWith("/api/session", expect.objectContaining({ method: "POST", body: JSON.stringify(credentials) }));
     expect(onSignedIn).toHaveBeenCalledWith(ada);
     expect(screen.queryByRole("link", { name: "Connect Memberful" })).not.toBeInTheDocument();
+  });
+
+  it("still asks for the password that connects Memberful when the page is loaded again, for as long as the browser keeps the account", async () => {
+    const fetch = respond(201, { user: ada });
+    history.replaceState(null, "", "/session/new?memberful=taken&email_address=ada%40example.com");
+    const optional = { ...withMemberful, account: { ...withMemberful.account, memberfulSignIn: false } };
+    const load = () => {
+      cleanup();
+      render(<SignInPage workspace={optional} onSignedIn={vi.fn()} />, { wrapper: FlashProvider });
+    };
+    load();
+    load();
+    expect(screen.getByRole("status")).toHaveTextContent(MEMBERFUL_SIGN_IN_PROBLEMS.taken);
+    expect(screen.getByLabelText("Email address")).toHaveValue("ada@example.com");
+
+    vi.spyOn(Date, "now").mockReturnValue(Date.now() + MEMBERFUL_MATCH_MINUTES * 60 * 1000);
+    load();
+    expect(screen.queryByRole("status")).not.toBeInTheDocument();
+    vi.mocked(Date.now).mockRestore();
+
+    load();
+    await userEvent.type(screen.getByLabelText("Ember password"), "correct horse{Enter}");
+    const credentials = { emailAddress: "ada@example.com", password: "correct horse", connectMemberful: true };
+    await waitFor(() => expect(fetch).toHaveBeenCalledWith("/api/session", expect.objectContaining({ body: JSON.stringify(credentials) })));
+    expect(history.state).toMatchObject({ memberfulMatch: null });
+    load();
+    expect(screen.queryByRole("status")).not.toBeInTheDocument();
+  });
+
+  it("still asks to connect Memberful after a wrong password, but not once the address is another", async () => {
+    const fetch = respond(401, { error: SIGN_IN_REJECTED });
+    fetch.mockImplementation(async () => Response.json({ error: SIGN_IN_REJECTED }, { status: 401 }));
+    history.replaceState(null, "", "/session/new?memberful=taken&email_address=ada%40example.com");
+    render(<SignInPage workspace={withMemberful} onSignedIn={vi.fn()} />, { wrapper: FlashProvider });
+    const bodies = () => fetch.mock.calls.map(([, init]) => JSON.parse(init!.body as string) as unknown);
+    await userEvent.type(screen.getByLabelText("Ember password"), "wrong{Enter}");
+    await screen.findByRole("alert");
+    expect(screen.getByRole("status")).toHaveTextContent(MEMBERFUL_SIGN_IN_PROBLEMS.taken);
+    await userEvent.type(screen.getByLabelText("Ember password"), "wrong again{Enter}");
+    await waitFor(() => expect(bodies()).toHaveLength(2));
+    await userEvent.type(screen.getByLabelText("Email address"), ".uk");
+    await userEvent.type(screen.getByLabelText("Password"), "wrong{Enter}");
+    await waitFor(() => expect(bodies()).toHaveLength(3));
+    expect(bodies()).toEqual([
+      { emailAddress: "ada@example.com", password: "wrong", connectMemberful: true },
+      { emailAddress: "ada@example.com", password: "wrong again", connectMemberful: true },
+      { emailAddress: "ada@example.com.uk", password: "wrong" },
+    ]);
   });
 
   it("says nothing of a connection, which only a page of the workspace says", () => {
@@ -795,13 +847,22 @@ describe("Sign in with a code Ember emails a Memberful member", () => {
     render(<SignInPage workspace={{ ...codes, passwordResetCodes: true }} onSignedIn={vi.fn()} />, { wrapper: FlashProvider });
     await ask(user);
     await user.type(codeField(), "1234 5678{Enter}");
-    expect(await screen.findByRole("status")).toHaveTextContent("Your code worked.");
+    expect(await screen.findByRole("status")).toHaveTextContent("Your code worked. An account here already uses this email. Enter your Ember password once to connect Memberful to it.");
     expect(screen.queryByRole("alert")).not.toBeInTheDocument();
     expect(screen.getByLabelText("Ember password")).toHaveFocus();
     expect(emailField()).toHaveValue("ada@example.com");
     expect(screen.getByRole("link", { name: "Reset it" })).toHaveAttribute("href", "/passwords/new?email_address=ada%40example.com");
     expect(history.state).toMatchObject({ memberfulCodeAsked: null });
+
+    // The page loaded again asks for the password still, until it's for another address.
+    cleanup();
+    render(<SignInPage workspace={codes} onSignedIn={vi.fn()} />, { wrapper: FlashProvider });
+    expect(screen.getByRole("status")).toHaveTextContent(/Your code worked/);
+    expect(emailField()).toHaveValue("ada@example.com");
     await user.clear(emailField());
+    expect(screen.queryByText(/Your code worked/)).not.toBeInTheDocument();
+    cleanup();
+    render(<SignInPage workspace={codes} onSignedIn={vi.fn()} />, { wrapper: FlashProvider });
     expect(screen.queryByText(/Your code worked/)).not.toBeInTheDocument();
   });
 
