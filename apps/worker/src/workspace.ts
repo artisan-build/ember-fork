@@ -922,6 +922,19 @@ export interface ClickAccess extends WebhookAccess {
 export type MemberfulRefusal = "off" | "unneeded" | "refused" | "membership" | "taken" | "claimed" | "another" | "failed";
 
 /**
+ * The Memberful account someone signed in to whose email address someone here has already ("taken"): its
+ * site, what's kept of it once it's connected, and when Memberful was asked about it, by the Workspace's
+ * clock, when it had an active membership.
+ */
+export interface MemberfulMatch {
+  site: string;
+  id: string;
+  fullName: string | null;
+  emailAddress: string;
+  readAt: number;
+}
+
+/**
  * What a join link does: joins, is off while an administrator has turned it off, or Memberful is members
  * only, or single sign-on the only way in, or isn't the join link.
  */
@@ -985,9 +998,10 @@ export type MemberfulCodeAsk = "asked" | "off" | "limited" | "unsendable";
  * What signing in with a code Ember emailed a Memberful member came to, but for whom it signed in and why
  * signing in with Memberful refused them (`signInElsewhere`): "limited" past sign-in's limit, "wrong" for
  * a code that doesn't work, whatever the reason, "nobody" once Memberful has no member with its address,
- * and "unchecked" while Memberful can't be asked, which leaves the code working.
+ * and "unchecked" while Memberful can't be asked, which leaves the code working. When someone here has
+ * the address already, it's the member's account, for their password to connect.
  */
-export type MemberfulCodeOutcome = Me | "joined" | MemberfulRefusal | "limited" | "wrong" | "nobody" | "unchecked";
+export type MemberfulCodeOutcome = Me | "joined" | { taken: MemberfulMatch } | Exclude<MemberfulRefusal, "taken"> | "limited" | "wrong" | "nobody" | "unchecked";
 
 /**
  * What asking for a code to connect a Memberful account from your profile came to: what asking for one
@@ -3546,40 +3560,82 @@ export class Workspace extends DurableObject<Env> {
     client: Client,
     kept: SignInKept,
   ): Promise<Me | "connected" | MemberfulRefusal> {
-    const { userId } = connecting;
     // One at a time, as signing in elsewhere is, so that two can't connect the same account.
     return this.closingSockets(async () => {
       const account = await this.joinableAccount();
       if (!rulesOf(account, via).only) return "unneeded";
-      if (await this.signInOutdated(via, issuer, member)) return "failed";
-      const linked = await this.store.linkedPerson(issuer, member.id, await this.otherWays(account));
-      if (linked && linked.userId !== userId) return "claimed";
-      if (linked) {
-        if (linked.status === "deactivated" || linked.status === "banned") return "refused";
-        const status = await this.settleMembership(issuer, member.id, linked, member.subscribed, readAt, true);
-        if (status !== "active" || (linked.membershipNeeded && !member.subscribed)) return "membership";
-      } else {
-        const person = await this.store.connectingPerson(userId, issuer);
-        if (!person) return "refused";
-        if (person.subject !== null) return "another";
-        if (person.membershipNeeded && !member.subscribed) return "membership";
-        const connected = await this.store.connectIdentity(connecting, linkedAccountOf(issuer, member), via, readAt, !member.subscribed, new Date().toISOString(), kept);
-        if (!connected) return "refused";
-        this.linkedSites.add(issuer);
-      }
-      await this.keepChecking(via, kept);
-      if (tokenDigest === null) {
-        // An account connected meanwhile, as by another connection started alongside, keeps this, the
-        // provider's latest word, as a session started with it would.
-        if (linked) await this.store.keepLinkedAccount(linkedAccountOf(issuer, member), kept, new Date().toISOString());
-        return "connected";
-      }
-      // On D1 a role change can overlap it, so it's remembered only if none did.
-      const session = await this.sessions.keep(tokenDigest, () =>
-        this.store.startLinkedSession(userId, sortableId(), tokenDigest, client, new Date().toISOString(), linkedAccountOf(issuer, member), kept),
-      );
-      return session ? meOf(session) : "refused";
+      return this.connectAccount(account, via, issuer, member, readAt, connecting, tokenDigest, client, kept);
     });
+  }
+
+  /**
+   * Connects the Memberful account `match` has, which someone signed in to and was asked for a password
+   * here since the person `connecting` is for has its address, once that password has checked out on the
+   * same browser, and signs them in with the session their cookie's token opens, as connecting one from
+   * their profile does (`connectElsewhere`), administrators too, keeping `rehash`, a digest made now of that
+   * password, in its digest's place when there is one, as signing in with it does (`startSession`). It
+   * goes by whether Memberful is on, not whether it's members only, as connecting by a proven address
+   * does (`linkVerifiedEmail`): "off" while it isn't.
+   */
+  async connectMemberfulMatch(
+    { site, readAt, ...account }: MemberfulMatch,
+    connecting: Connecting,
+    rehash: string | null,
+    tokenDigest: string,
+    client: Client,
+  ): Promise<Me | "connected" | MemberfulRefusal> {
+    // They're here already, so nothing is made of its name, and only a member with an active membership is asked for a password.
+    const member = { ...account, names: [], subscribed: true };
+    return this.closingSockets(async () => {
+      const joinable = await this.joinableAccount();
+      if (!rulesOf(joinable, "memberful").joins) return "off";
+      const connected = await this.connectAccount(joinable, "memberful", site, member, readAt, connecting, tokenDigest, client, NOTHING_KEPT);
+      if (typeof connected !== "string" && rehash !== null) await this.store.rehashPassword(connecting.userId, connecting.passwordDigest, rehash);
+      return connected;
+    });
+  }
+
+  /** Connects an account elsewhere as `connectElsewhere` says, once `via` may, one at a time with the other changes. */
+  private async connectAccount(
+    account: JoinableAccount | null,
+    via: SignInElsewhere,
+    issuer: string,
+    member: MemberElsewhere,
+    readAt: number,
+    connecting: Connecting,
+    tokenDigest: string | null,
+    client: Client,
+    kept: SignInKept,
+  ): Promise<Me | "connected" | MemberfulRefusal> {
+    const { userId } = connecting;
+    if (await this.signInOutdated(via, issuer, member)) return "failed";
+    const linked = await this.store.linkedPerson(issuer, member.id, await this.otherWays(account));
+    if (linked && linked.userId !== userId) return "claimed";
+    if (linked) {
+      if (linked.status === "deactivated" || linked.status === "banned") return "refused";
+      const status = await this.settleMembership(issuer, member.id, linked, member.subscribed, readAt, true);
+      if (status !== "active" || (linked.membershipNeeded && !member.subscribed)) return "membership";
+    } else {
+      const person = await this.store.connectingPerson(userId, issuer);
+      if (!person) return "refused";
+      if (person.subject !== null) return "another";
+      if (person.membershipNeeded && !member.subscribed) return "membership";
+      const connected = await this.store.connectIdentity(connecting, linkedAccountOf(issuer, member), via, readAt, !member.subscribed, new Date().toISOString(), kept);
+      if (!connected) return "refused";
+      this.linkedSites.add(issuer);
+    }
+    await this.keepChecking(via, kept);
+    if (tokenDigest === null) {
+      // An account connected meanwhile, as by another connection started alongside, keeps this, the
+      // provider's latest word, as a session started with it would.
+      if (linked) await this.store.keepLinkedAccount(linkedAccountOf(issuer, member), kept, new Date().toISOString());
+      return "connected";
+    }
+    // On D1 a role change can overlap it, so it's remembered only if none did.
+    const session = await this.sessions.keep(tokenDigest, () =>
+      this.store.startLinkedSession(userId, sortableId(), tokenDigest, client, new Date().toISOString(), linkedAccountOf(issuer, member), kept),
+    );
+    return session ? meOf(session) : "refused";
   }
 
   /**
@@ -4126,7 +4182,8 @@ export class Workspace extends DurableObject<Env> {
    * as before an administrator gave Ember another site's keys, answers "failed". The code proves the
    * address is the member's, so it links them to whoever here proved it theirs too, by joining with a
    * link emailed to it, where signing in on Memberful's page asks them for their password
-   * (`linkVerifiedEmail`).
+   * (`linkVerifiedEmail`). Anyone else here with the address is asked for theirs too, which connects the
+   * member's account (`connectMemberfulMatch`), so the answer has it.
    */
   async signInWithMemberfulCode(ip: string, emailAddress: string, codeDigest: string, api: MemberfulApi, tokenDigest: string, client: Client): Promise<MemberfulCodeOutcome> {
     if (!this.signInAttempts.attempt(ip)) return "limited";
@@ -4141,7 +4198,9 @@ export class Workspace extends DurableObject<Env> {
     if (!(await this.store.spendMemberfulCode(emailAddress, codeDigest, new Date().toISOString()))) return codeRefused("the code was spent meanwhile", "wrong");
     if (member === "nobody") return codeRefused("no member of the Memberful site has the address now", "nobody");
     // The code proves the address is theirs, which Memberful's word alone doesn't.
-    return this.signInElsewhere("memberful", api.site, { ...member, emailVerified: true }, readAt, tokenDigest, client, NOTHING_KEPT);
+    const outcome = await this.signInElsewhere("memberful", api.site, { ...member, emailVerified: true }, readAt, tokenDigest, client, NOTHING_KEPT);
+    if (outcome !== "taken") return outcome;
+    return { taken: { site: api.site, id: member.id, fullName: member.fullName, emailAddress: member.emailAddress ?? emailAddress, readAt } };
   }
 
   /**

@@ -439,7 +439,7 @@ test.describe("Sign in with a code Ember emails", () => {
     await expect(memberfulSection(page)).toContainText(`Connected as ${member.fullName} (${member.email}). You can sign in with Memberful or your password.`);
   });
 
-  test("a member whose Memberful email address someone typed as they joined with the join link is sent to sign in with that someone's password, which connects Memberful", async ({
+  test("a member whose Memberful email address someone typed as they joined with the join link is asked for that someone's password once, which connects Memberful", async ({
     page,
     browser,
     baseURL,
@@ -457,7 +457,16 @@ test.describe("Sign in with a code Ember emails", () => {
     await expect(page.getByLabel("Email address")).toHaveValue(joiner.emailAddress);
     await page.getByLabel("Password").fill(joiner.password);
     await page.getByRole("button", { name: "Sign in", exact: true }).click();
-    await expect(page.getByText(/Your Ember password worked. Connect your Memberful account to finish signing in/)).toBeVisible();
+    await expect(composer(page)).toBeVisible();
+
+    // From then on a code signs them in by itself.
+    await logOut(page);
+    await expect(page.getByRole("button", { name: "Email me a code" })).toBeVisible();
+    await page.getByLabel("Email address").fill(joiner.emailAddress);
+    await signInWithCode(page, await askForCode(page, joiner.emailAddress));
+    await expect(composer(page)).toBeVisible();
+    await page.goto("/users/me/profile");
+    await expect(page.getByLabel("Email address")).toHaveValue(joiner.emailAddress);
   });
 });
 
@@ -544,9 +553,14 @@ test.describe("Connect Memberful", () => {
     await expect(page.getByLabel("Email address")).toHaveValue(joiner.emailAddress);
   });
 
-  test("a member with an account from before connects Memberful as they sign in with their password", async ({ page, browser, baseURL, request }) => {
+  test("a member with an account from before, whose email address Memberful has too, connects Memberful with their password once they've signed in there", async ({
+    page,
+    browser,
+    baseURL,
+    request,
+  }) => {
     const joiner = await joinedWithPassword(browser, baseURL!, request, nameFor("Mary"));
-    // Memberful has their email address too, which never matches them to an account here.
+    // Their address alone never matches them to an account here.
     const member = site.add(joiner.name, joiner.emailAddress);
     await turnMemberful(request, true);
 
@@ -557,12 +571,29 @@ test.describe("Connect Memberful", () => {
     await expect(page.getByLabel("Email address")).toHaveValue(joiner.emailAddress);
     await page.getByLabel("Password").fill(joiner.password);
     await page.getByRole("button", { name: "Sign in", exact: true }).click();
+
+    // Signed in as themselves, on the page they were sent to sign in from.
+    await expect(memberfulSection(page)).toContainText(`Connected as ${member.fullName} (${joiner.emailAddress}). You sign in with Memberful.`);
+    await expect(page.getByLabel("Email address")).toHaveValue(joiner.emailAddress);
+  });
+
+  test("a member with an account from before connects Memberful as they sign in with their password", async ({ page, browser, baseURL, request }) => {
+    const joiner = await joinedWithPassword(browser, baseURL!, request, nameFor("Mary"));
+    const member = site.add(joiner.name);
+    await turnMemberful(request, true);
+
+    await useOwnAddress(page);
+    await page.goto("/users/me/profile");
+    await page.getByRole("button", { name: "Sign in with a password" }).click();
+    await page.getByLabel("Email address").fill(joiner.emailAddress);
+    await page.getByLabel("Password").fill(joiner.password);
+    await page.getByRole("button", { name: "Sign in", exact: true }).click();
     await expect(page.getByText(/Your Ember password worked. Connect your Memberful account to finish signing in/)).toBeVisible();
     await page.getByRole("link", { name: "Connect Memberful" }).click();
     await signInThereAs(page, member);
 
     // Signed in as themselves, on the page they were sent to sign in from.
     await expect(page.getByLabel("Email address")).toHaveValue(joiner.emailAddress);
-    await expect(memberfulSection(page)).toContainText(`Connected as ${member.fullName} (${joiner.emailAddress}). You sign in with Memberful.`);
+    await expect(memberfulSection(page)).toContainText(`Connected as ${member.fullName} (${member.email}). You sign in with Memberful.`);
   });
 });

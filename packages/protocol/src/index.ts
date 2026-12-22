@@ -1656,7 +1656,15 @@ export interface PasswordSignIn {
    * connect a member's account there first (`MemberfulConnection`), as Sign in with Memberful names it.
    */
   returnTo?: string;
+  /**
+   * Whether to connect the Memberful account this browser just signed in to, whose email address is this
+   * one, as the page says it will while it asks for the password (`MEMBERFUL_SIGN_IN_PROBLEMS.taken`).
+   */
+  connectMemberful?: boolean;
 }
+
+/** How many minutes a browser keeps the Memberful account it just signed in to for a password to connect (`PasswordSignIn.connectMemberful`). */
+export const MEMBERFUL_MATCH_MINUTES = 10;
 
 /** Signing in with a sign-in link (`POST /api/session/transfers`): its id, which the link's address keeps out of every request's. */
 export interface LinkSignIn {
@@ -1820,9 +1828,10 @@ export const MEMBERFUL_SIGN_IN_PROBLEMS = {
    * Someone here has the Memberful account's email address already, which matches accounts only where a
    * code Ember emailed proved it the member's, and someone other than an administrator proved it theirs
    * here too, by joining with a link emailed to it or resetting their password with a code emailed to it.
-   * The password may sign them in directly or lead to a separate connection step.
+   * Their password then connects the two as it signs them in (`PasswordSignIn.connectMemberful`), so it's
+   * asked for once.
    */
-  taken: "Your Memberful email matches an account here. Enter your Ember password to confirm it's yours.",
+  taken: "Your Memberful email matches an account here. Enter your Ember password once to connect Memberful to it.",
   /** The Memberful account is connected to someone else here already. */
   claimed: "That Memberful account is connected to someone else here.",
   /** Your account is connected to another account at the Memberful site already. */
