@@ -13,13 +13,14 @@ import {
   type YourOutsideAi,
 } from "@ember/protocol/outside";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { OPENGRAPH_EMBED_CONTENT_TYPE } from "@ember/richtext";
 import { MAX_MARKDOWN_LENGTH } from "../src/bots/markdown";
 import { ChatRoom } from "../src/chat-room";
 import { toBase64url } from "../src/encoding";
 import { MAX_SHOWN_LENGTH, MESSAGES_FOUND, SENDING_TOO_FAST, TOO_MUCH_MARKDOWN } from "../src/outside/tools";
 import { SearchIndex } from "../src/search-index";
 import { MAX_OUTSIDE_CLIENTS, OUTSIDE_SENDS_PER_MINUTE } from "../src/workspace";
-import { api, connect, cookieOf, createRoom, direct, freshDeploy, holding, origin, post, roomSql, settle, shown, signIn, upload, workspaceSql, type Session, type Socket } from "./support";
+import { api, apiWith, connect, cookieOf, createRoom, direct, freshDeploy, holding, origin, post, roomSql, settle, shown, signIn, upload, workspaceSql, type Session, type Socket } from "./support";
 
 // Outside AI: an AI app connects to Ember over the Model Context Protocol, at `/mcp`, and signs in
 // with OAuth, where Ember is the authorization server. The tests are the app: they find out how to sign
@@ -850,6 +851,30 @@ describe("What a connected AI app sends", () => {
     expect(answered.message).toEqual({ id: expect.any(String), at: expect.any(String), from: "Grace Hopper", text: "Yes", reply_to: question.id });
     const thread = await found<{ replies: unknown[] }>(token, "read_thread", { room_id: general, message_id: question.id });
     expect(thread.replies).toEqual([answered.message]);
+    ada.close();
+  });
+
+  it("previews the first link it sends but Ember's own, as the composer would", async () => {
+    const { administrator, token, general } = await sending();
+    const page = "https://pages.example/deep-dive";
+    const picture = "https://pages.example/card.png";
+    addresses["pages.example"] = ["93.184.216.34"];
+    const fakes = vi.mocked(fetch).getMockImplementation()!;
+    vi.mocked(fetch).mockImplementation(async (input, init) => {
+      const url = new Request(input, init).url;
+      if (url === page) return new Response(`<meta property="og:title" content="A deep dive"><meta property="og:description" content="What it covers."><meta property="og:image" content="${picture}">`, { headers: { "Content-Type": "text/html" } });
+      if (url === picture) return new Response(null, { headers: { "Content-Type": "image/png" } });
+      return fakes(input, init);
+    });
+    // A page opened where a deploy puts Ember tells it that address is its own.
+    const own = "https://ember.example.workers.dev";
+    expect((await apiWith({}, `${own}/api/bootstrap`)).status).toBe(200);
+    const ada = await connect(general, administrator);
+
+    await found<Sent>(token, "send_message", { room_id: general, text: `See [the room](${own}/rooms/${general}) and ${page}` });
+    const { message: previewed } = await ada.next("message.created");
+    expect(previewed.body).toContain(OPENGRAPH_EMBED_CONTENT_TYPE);
+    expect(previewed.body).toContain(picture);
     ada.close();
   });
 

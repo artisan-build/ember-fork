@@ -337,6 +337,14 @@ function webPartsOf(text: string, fetchable: Fetchable): { images: CardImage[]; 
   return { images, links, previewed };
 }
 
+/**
+ * The first web link in Markdown `text` a person wrote that may have a preview, as the composer would
+ * preview it: any but those on Ember's own `ownHosts`, which the composer asks for none of.
+ */
+export function firstLinkToPreview(text: string, ownHosts: readonly string[]): string | null {
+  return webPartsOf(text, { picture: () => false, preview: (url) => !isOnHost(url, ownHosts) }).previewed;
+}
+
 /** Where a Markdown link or picture to `href` goes, as `markdownHtml` reads it, when that's a web address. */
 function webAddressOf(href: string, autolink = false): string | null {
   // An autolink's address is its text, with no character references, though a `www.` one's link has "http://" in front.
