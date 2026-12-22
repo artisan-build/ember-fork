@@ -33,17 +33,19 @@ import { returnPath } from "@/lib/return-path";
 import { forgetSsoOutcome, ssoOutcomeOnArrival } from "@/lib/sso";
 
 // The sign-in page. A refused sign-in shakes the card and says why at the top of the form, in place of a
-// flash, keeping the email address and emptying the password. One that fails on Ember's side says so over
-// the card, as when Ember can't be reached, keeping both. While Memberful is members only, the card
+// flash, keeping the email address and emptying the password. One that fails on Ember's side says so
+// over the card, as when Ember can't be reached, keeping both. While Memberful is members only, the card
 // offers signing in with Memberful instead, and the email and password form to those who ask for it:
 // administrators, and members with an account from before, whose password then asks them to connect
-// their Memberful account. Otherwise, while Memberful's members sign in with it, the card links to that
-// under the form. While Ember can email Memberful's members a code to sign in with, the card asks for
-// that itself, in place of sending them to Memberful's page, which it links to under its form. Single
-// sign-on works the same way, named as the provider is: while it's the only way in, the card offers Sign
-// in with it instead of the form, and otherwise links to it under the form. While anyone may sign up, it
-// links to the page for that, and it says why a way to join that's off sent someone here. While Ember
-// can send email, the form links to resetting a forgotten password with a code Ember emails.
+// their Memberful account. Someone who signed in with Memberful first, and whose email address there is
+// someone's here, is asked for the password on the form, which connects the two. Otherwise, while
+// Memberful's members sign in with it, the card links to that under the form. While Ember can email
+// Memberful's members a code to sign in with, the card asks for that itself, in place of sending them to
+// Memberful's page, which it links to under its form. Single sign-on works the same way, named as the
+// provider is: while it's the only way in, the card offers Sign in with it instead of the form, and
+// otherwise links to it under the form. While anyone may sign up, it links to the page for that, and it
+// says why a way to join that's off sent someone here. While Ember can send email, the form links to
+// resetting a forgotten password with a code Ember emails.
 
 /** What a Memberful or single sign-on sign-in that came back here says went wrong, as this page's address names it, if it does. */
 function problemOnArrival(): { text: string; taken: "memberful" | "sso" | null } | null {
@@ -132,7 +134,7 @@ export function SignInPage({ workspace, onSignedIn }: { workspace: SignedOutWork
   const [shaking, setShaking] = useState(false);
   const [problem, setProblem] = useState<string | null>(() => (arrival && !arrival.taken ? arrival.text : joiningProblemOnArrival()));
   const [refusal, setRefusal] = useState<string | null>(() => (arrival?.taken === "sso" ? arrival.text : null));
-  // A valid code or Memberful return can require a password without anything having gone wrong.
+  // A valid code or Memberful return can require a password, which connects the two, without anything having gone wrong.
   const [confirmation, setConfirmation] = useState<string | null>(() => (arrival?.taken === "memberful" ? arrival.text : null));
   const [connections, setConnections] = useState<Connection[] | null>(null);
   const connectingMemberful = connections?.length === 1 && connections[0]?.memberful;
@@ -174,7 +176,13 @@ export function SignInPage({ workspace, onSignedIn }: { workspace: SignedOutWork
     setRefusal(null);
     try {
       // Connecting Memberful, or single sign-on, comes back to the page this tab was sent here from, signed in.
-      const answer = await signIn({ emailAddress, password: passwordInput.current?.value ?? "", returnTo: returnPath() ?? undefined });
+      const answer = await signIn({
+        emailAddress,
+        password: passwordInput.current?.value ?? "",
+        returnTo: returnPath() ?? undefined,
+        // While the card says the password connects the Memberful account this browser just signed in to.
+        ...(confirmation !== null && { connectMemberful: true }),
+      });
       if ("memberfulConnection" in answer || "ssoConnection" in answer) return connect(connectionsOf(answer, ssoName));
       onSignedIn(answer);
     } catch (error) {
@@ -258,7 +266,7 @@ export function SignInPage({ workspace, onSignedIn }: { workspace: SignedOutWork
             onTaken={() => {
               changeCodeAsked(null);
               switchTo("password");
-              setConfirmation("Your code worked. An account here already uses this email. Enter your Ember password to continue.");
+              setConfirmation("Your code worked. An account here already uses this email. Enter your Ember password once to connect Memberful to it.");
             }}
             onBusy={setBusy}
             onProblem={setProblem}

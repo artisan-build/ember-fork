@@ -735,9 +735,26 @@ describe("Sign in with Memberful", () => {
       fakeMemberful({ email: ada.emailAddress });
       const response = await signInWithMemberful();
       expect(locationOf(response)).toBe(backToSignIn("taken", ada.emailAddress));
-      expect(response.headers.getSetCookie()).toEqual(["__Host-memberful_state=; Path=/; Max-Age=0; HttpOnly; SameSite=Lax; Secure"]);
+      expect(response.headers.getSetCookie()).toEqual([
+        expect.stringMatching(/^__Host-memberful_match=v1\.[\w.-]+; Path=\/; Max-Age=600; HttpOnly; SameSite=Lax; Secure$/),
+        "__Host-memberful_state=; Path=/; Max-Age=0; HttpOnly; SameSite=Lax; Secure",
+      ]);
       expect(await count("users")).toBe(1);
       expect(await count("identities")).toBe(0);
+    });
+
+    it("connects the account of someone here with the address, an administrator too, as they sign in with their password next, when the page asks", async () => {
+      const administrator = await setUpWithMemberful();
+      fakeMemberful({ email: ada.emailAddress });
+      const taken = await signInWithMemberful();
+      const signedIn = await withKeys("/api/session", {
+        method: "POST",
+        headers: { "CF-Connecting-IP": IP, Cookie: taken.headers.getSetCookie()[0]!.split(";")[0]! },
+        body: JSON.stringify({ emailAddress: ada.emailAddress, password: ada.password, connectMemberful: true }),
+      });
+      expect(signedIn.status, await signedIn.clone().text()).toBe(201);
+      expect(await identities()).toEqual([{ issuer: SITE, subject: "4242", user_id: administrator.user.id }]);
+      expect((await signedInAs(await signInWithMemberful())).id).toBe(administrator.user.id);
     });
 
     it("tells someone without an active membership so, and creates nothing", async () => {
