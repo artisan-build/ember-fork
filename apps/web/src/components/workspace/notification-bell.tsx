@@ -1,8 +1,10 @@
 import { useCallback, useEffect, useRef, useState, type ComponentProps, type MouseEvent } from "react";
 import type { Involvement } from "@ember/protocol";
 import { Bell, BellOff, Xmark } from "@/components/icons/iconoir";
-import { Button } from "@/components/ui/button";
+import { Dialog, DialogContent, DialogDescription, DialogTitle } from "@/components/ui/dialog";
+import { useMediaQuery } from "@/hooks/use-media-query";
 import { usePush } from "@/hooks/use-push";
+import { routeOf } from "@/hooks/use-route";
 import { isSignedOut } from "@/lib/api";
 import { INVOLVEMENT_LABELS } from "@/lib/involvement";
 import { pushAllowed, type PushNotice } from "@/lib/push";
@@ -10,6 +12,7 @@ import { cn } from "@/lib/utils";
 import { InvolvementButton } from "./involvement-button";
 import { NotificationHelp } from "./notification-help";
 import { HEADER_BUTTON } from "./page-header";
+import { DIALOG, DIALOG_BACKDROP, DIALOG_TITLE, MAIN_ACTION, OTHER_ACTION } from "./unsaved-changes";
 
 /** A notice the dialog shows, numbered, so the same one again opens the help afresh. */
 interface Shown {
@@ -132,45 +135,67 @@ function useFeedback() {
   return { feedback, show };
 }
 
-const DIALOG = "m-auto w-[50ch] max-w-[calc(100dvw-2rem)] rounded-[1em] border bg-background p-4 text-foreground shadow-[0_8px_24px_var(--color-menu-shadow)] [--inline-space:1rem] backdrop:bg-(image:--setup-backdrop) backdrop:opacity-75";
+/** Where this browser remembers that it's been offered notifications. */
 const OFFERED = "ember:notifications-offered";
 
+/** Whether something else has the page: a dialog, or a hang's link, which opens the hang's preview once the rooms load. */
+function pageTaken(): boolean {
+  const route = routeOf(location.pathname);
+  return (route.page === "room" && route.hang === true) || document.querySelector("dialog[open], [role=dialog]") !== null;
+}
+
+/**
+ * Offers to turn notifications on, once in each browser, as Ember first opens as an installed app, or as
+ * installing it moves its tab into the app's window, since the bell is easily missed there. It offers
+ * only where the bell could turn them on by asking, and what else has the page then (`pageTaken`) leaves
+ * the offer for the next time Ember opens. Enable does what the bell does.
+ */
 export function NotificationOffer({ vapidPublicKey }: { vapidPublicKey: string | null }) {
   const { on, turnOn } = usePush();
-  const dialog = useRef<HTMLDialogElement>(null);
+  const installed = useMediaQuery("(display-mode: standalone)");
+  const [offering, setOffering] = useState(false);
   const [shown, setShown] = useState<Shown | null>(null);
 
   useEffect(() => {
-    if (on || !vapidPublicKey || !matchMedia("(display-mode: standalone)").matches) return;
-    if (!pushAllowed() || Notification.permission !== "default") return;
+    if (on || !vapidPublicKey || !installed || !pushAllowed() || Notification.permission !== "default" || pageTaken()) return;
     try {
       if (localStorage.getItem(OFFERED)) return;
       localStorage.setItem(OFFERED, "1");
     } catch {
-      // Skip the offer if we can't remember it next time.
+      // It would offer them every time if it couldn't remember that it has.
       return;
     }
-    dialog.current?.showModal();
-  }, [on, vapidPublicKey]);
+    setOffering(true);
+  }, [on, vapidPublicKey, installed]);
 
   const enable = async () => {
-    dialog.current?.close();
+    setOffering(false);
     const notice = await turnOn();
     if (notice) setShown({ notice, count: 1 });
   };
 
   if (shown) return <NotificationSetup shown={shown} />;
   return (
-    <dialog ref={dialog} aria-label="Enable notifications" className={DIALOG}>
-      <div className="flex flex-col items-center gap-4 text-center">
-        <Bell className="size-10" />
-        <p className="text-balance">Get alerts for new messages{"setAppBadge" in navigator && " and an unread count on the app icon"}.</p>
-        <div className="flex flex-wrap justify-center gap-2">
-          <Button variant="ghost" onClick={() => dialog.current?.close()}>Not now</Button>
-          <Button onClick={enable}>Enable notifications</Button>
+    <Dialog open={offering} onOpenChange={setOffering}>
+      {/* Offered only once, it isn't lost to a press beside it. */}
+      <DialogContent showCloseButton={false} overlayClassName={DIALOG_BACKDROP} onInteractOutside={(event) => event.preventDefault()} className={DIALOG}>
+        <div aria-hidden="true" className="mb-5 grid size-[46px] place-items-center rounded-xl border bg-surface">
+          <Bell className="size-[22px]" />
         </div>
-      </div>
-    </dialog>
+        <DialogTitle className={DIALOG_TITLE}>Enable notifications?</DialogTitle>
+        <DialogDescription className="leading-[1.65]">
+          Get alerts for new messages{"setAppBadge" in navigator && " and an unread count on the app icon"}.
+        </DialogDescription>
+        <div className="mt-[26px] flex justify-end gap-2.5">
+          <button type="button" onClick={() => setOffering(false)} className={OTHER_ACTION}>
+            Not now
+          </button>
+          <button type="button" onClick={enable} className={MAIN_ACTION}>
+            Enable
+          </button>
+        </div>
+      </DialogContent>
+    </Dialog>
   );
 }
 
@@ -195,7 +220,7 @@ function NotificationSetup({ shown }: { shown: Shown | null }) {
     <dialog
       ref={dialog}
       aria-label="Notification setup"
-      className={DIALOG}
+      className="m-auto w-[50ch] max-w-[calc(100dvw-2rem)] rounded-[1em] border bg-background p-4 text-foreground shadow-[0_8px_24px_var(--color-menu-shadow)] [--inline-space:1rem] backdrop:bg-(image:--setup-backdrop) backdrop:opacity-75"
     >
       <div className="flex flex-col text-center">
         <span className="mx-auto">

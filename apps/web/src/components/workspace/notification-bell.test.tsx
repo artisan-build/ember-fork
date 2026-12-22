@@ -1,4 +1,4 @@
-import type { Account, Room } from "@ember/protocol";
+import { hangPath, type Account, type Room } from "@ember/protocol";
 import { act, fireEvent, render, screen, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { afterEach, describe, expect, it, vi } from "vitest";
@@ -260,47 +260,83 @@ describe("Custom domain", () => {
   });
 });
 
-describe("Offering notifications after install", () => {
-  function openApp(key: string | null = KEY, permission = "default", installed = true) {
-    vi.stubGlobal("matchMedia", (query: string) => ({ matches: installed && query === "(display-mode: standalone)", addEventListener() {}, removeEventListener() {} }));
+describe("Offering notifications once Ember is installed", () => {
+  const offer = () => screen.queryByRole("dialog", { name: "Enable notifications?" });
+
+  /** Opens Ember, as an installed app unless it says otherwise. Answers how to install it, which moves its tab into the app's window. */
+  function openApp({ key = KEY, permission = "default", installed = true }: { key?: string | null; permission?: NotificationPermission; installed?: boolean } = {}) {
+    const listeners = new Set<() => void>();
+    vi.stubGlobal("matchMedia", (query: string) => ({
+      get matches() {
+        return installed && query === "(display-mode: standalone)";
+      },
+      addEventListener: (_: string, listener: () => void) => listeners.add(listener),
+      removeEventListener: (_: string, listener: () => void) => listeners.delete(listener),
+    }));
     vi.stubGlobal("Notification", { permission });
-    return render(
+    const { unmount } = render(
       <PushProvider vapidPublicKey={key} platform={CHROME_MAC}>
         <NotificationOffer vapidPublicKey={key} />
       </PushProvider>,
     );
+    const install = () =>
+      act(() => {
+        installed = true;
+        listeners.forEach((listener) => listener());
+      });
+    return { unmount, install };
   }
 
   afterEach(() => {
     vi.unstubAllGlobals();
-    localStorage.clear();
+    history.replaceState(null, "", "/");
   });
 
-  it("waits for a click and remembers Not now across launches", () => {
-    const first = openApp();
+  it("waits for a press, and offers nothing again after Not now", () => {
+    const { unmount } = openApp();
     fireEvent.click(screen.getByRole("button", { name: "Not now" }));
-    expect(screen.queryByRole("dialog")).toBeNull();
+    expect(offer()).not.toBeInTheDocument();
     expect(turnOnPush).not.toHaveBeenCalled();
-    first.unmount();
+    unmount();
     openApp();
-    expect(screen.queryByRole("dialog")).toBeNull();
+    expect(offer()).not.toBeInTheDocument();
   });
 
-  it("asks from the click and shows the same help as the bell on failure", async () => {
+  it("turns them on from the press, or says why they aren't on, as the bell does", async () => {
     vi.mocked(turnOnPush).mockResolvedValueOnce(BLOCKED);
     openApp();
     expect(turnOnPush).not.toHaveBeenCalled();
-    fireEvent.click(enableButton());
+    fireEvent.click(screen.getByRole("button", { name: "Enable" }));
     expect(turnOnPush).toHaveBeenCalledWith(KEY);
-    expect(await screen.findByText(BLOCKED.title)).toBeVisible();
+    expect(await screen.findByRole("heading", { name: BLOCKED.title })).toBeVisible();
+    expect(offer()).not.toBeInTheDocument();
   });
 
-  it("skips browser tabs, unconfigured servers and permissions already decided", () => {
-    openApp(KEY, "default", false).unmount();
-    openApp(null).unmount();
-    openApp(KEY, "granted").unmount();
-    openApp(KEY, "denied").unmount();
+  it("offers nothing in a browser's tab, on a server without Web Push, or once the browser has been asked", () => {
+    openApp({ installed: false }).unmount();
+    openApp({ key: null }).unmount();
+    openApp({ permission: "granted" }).unmount();
+    openApp({ permission: "denied" }).unmount();
     openApp();
-    expect(enableButton()).toBeVisible();
+    expect(offer()).toBeVisible();
+  });
+
+  it("offers them as installing Ember moves its tab into the app's window", () => {
+    const { install } = openApp({ installed: false });
+    expect(offer()).not.toBeInTheDocument();
+    install();
+    expect(offer()).toBeVisible();
+  });
+
+  it("leaves the offer for next time when a hang's link opened Ember, or a dialog is open", () => {
+    history.replaceState(null, "", hangPath(general.id));
+    openApp().unmount();
+    history.replaceState(null, "", "/");
+    const dialog = document.body.appendChild(document.createElement("dialog"));
+    dialog.showModal();
+    openApp().unmount();
+    dialog.remove();
+    openApp();
+    expect(offer()).toBeVisible();
   });
 });
