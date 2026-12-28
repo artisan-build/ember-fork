@@ -197,11 +197,11 @@ request names that full commit so it can be reviewed independently of the tag. M
 the update, as every push to `main` does, and that's all: each room's and the
 workspace's tables bring themselves up to date the first time they open. A page left open goes on
 running the Ember it loaded, so within a minute of the deploy while it's shown, or as it's shown
-again, it says **Ember has been updated**, with **Reload** to load the update. Closing the pull request
-instead turns that release down until the next, whose pull request brings its changes too. Workers
-Builds builds each pull request's branch as a Preview, and the pull request shows whether it built;
-that's all a Preview is for, since `wrangler.jsonc` gives Previews none of Ember's bindings and no
-address.
+again, it says **Ember has been updated**, with **Reload** to load the update, which signing in on
+such a page does by itself. Closing the pull request instead turns that release down until the next,
+whose pull request brings its changes too. Workers Builds builds each pull request's branch as a
+Preview, and the pull request shows whether it built; that's all a Preview is for, since
+`wrangler.jsonc` gives Previews none of Ember's bindings and no address.
 
 Ember tells its administrators too: while a newer release is out, Admin on the rail has a dot, and
 General, in Community settings, names the release, with its notes and how to update. For a copy the
@@ -552,7 +552,17 @@ password. Anyone else here with the address is asked for their password first, a
 which connects it: an administrator, whom an address alone never connects, and someone whose address
 nothing proved, such as one who joined with the join link, where anyone can type a colleague's
 address. Only a member with an active membership is connected this way, and never to an account
-connected to another member of the site already.
+connected to another member of the site already. Whoever is connected without a username, as people
+who joined with a password are until they pick one, gets one made from their name.
+
+While Memberful is members only, below, the code is how everyone signs in, so it's enough for those two
+too, and nobody is asked for a password. An administrator, whose password a code emailed to the same
+address resets anyway, is connected as they are, and keeps their password. An account whose address
+nothing proved becomes the address's owner's alone, since someone else may have typed it: its password,
+its sessions on other devices, and the apps connected as it all end, and its rooms and messages stay.
+A message scheduled before then isn't sent when it's due, but waits in its room for the owner to send,
+move or delete. Someone who signs in on Memberful's page instead is sent back for a code, not a
+password.
 
 Members only, under Memberful, keeps Ember to the site's members: the sign-in page offers Sign in
 with Memberful in place of its form, asking for a code itself while Ember emails them, Open, the join
@@ -820,6 +830,10 @@ pnpm exec wrangler secret put VAPID_PRIVATE_KEY
 Without them push is off, and `/api/health` tells an administrator why. Keep the pair once people
 use it: browsers subscribe with its public key, so a new pair leaves everyone to turn notifications
 on again. A pair from Campfire's `VAPID_PUBLIC_KEY` and `VAPID_PRIVATE_KEY` works as it is.
+
+Each person turns notifications on in each of their browsers, with the bell in a room's header. While
+push is on, Ember also offers them once, as it first opens as an installed app, where the bell is
+easily missed. Not now leaves them to the bell.
 
 A new message is pushed from its room's Durable Object as the room tells the Workspace of it, to the
 subscriptions of the members who aren't viewing the room and want to hear of it: each person keeps
