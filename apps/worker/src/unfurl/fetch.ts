@@ -1,3 +1,4 @@
+import { previewSiteOf } from "@ember/protocol/outside";
 import { strip } from "@ember/richtext";
 import { checkHost, type Resolve } from "./guard";
 import { parseHttpUri, requestTarget, type HttpUri } from "./uri";
@@ -33,7 +34,7 @@ export interface Network {
   resolve(host: string, signal: AbortSignal): Promise<string[]>;
 }
 
-/** One unfurl's way out: its network, its deadline, the subrequests it has made, and the hosts it has checked, once each. */
+/** One unfurl's way out: its network, its deadline, the only sites its page may be at, if it's kept to some, the subrequests it has made, and the hosts it has checked, once each. */
 export class Outbound {
   private subrequests = 0;
   private readonly checkedHosts = new Map<string, Promise<void>>();
@@ -41,6 +42,7 @@ export class Outbound {
   constructor(
     private readonly network: Network,
     readonly deadline: AbortSignal,
+    readonly sites?: readonly string[],
   ) {}
 
   fetch(request: Request): Promise<Response> {
@@ -67,6 +69,9 @@ export class Outbound {
     if (this.subrequests > MAX_SUBREQUESTS) throw new Error("Out of subrequests");
   }
 }
+
+/** Whether `uri` is at one of `sites`, as `previewSiteOf` has them. */
+export const isAtSite = ({ host }: HttpUri, sites: readonly string[]) => sites.includes(previewSiteOf(host) ?? "");
 
 /** `Location#valid?`: whether `url` is an http(s) URL whose host passes the guard. */
 export async function isValidLocation(outbound: Outbound, url: string): Promise<boolean> {
@@ -125,7 +130,7 @@ export function looksLikeFileOrMedia(url: string): boolean {
 
 /** `Fetch#fetch_document`: a 200 `text/html` response's body, at most `MAX_BODY_SIZE`, or null. */
 async function fetchDocument(outbound: Outbound, uri: HttpUri): Promise<Uint8Array | null> {
-  const { response, exchange } = await request(outbound, uri, "GET");
+  const { response, exchange } = await request(outbound, uri, "GET", outbound.sites);
   try {
     const acceptable = response.status === 200 && mediaType(response.headers) === "text/html" && (contentLength(response.headers) ?? 0) <= MAX_BODY_SIZE;
     return acceptable ? await readBody(response, exchange) : null;
@@ -134,8 +139,8 @@ async function fetchDocument(outbound: Outbound, uri: HttpUri): Promise<Uint8Arr
   }
 }
 
-/** Sends `method` to `uri`, following redirects (any 3xx, 304 included) to absolute http(s) URLs that pass the guard. */
-async function request(outbound: Outbound, uri: HttpUri, method: "GET" | "HEAD"): Promise<{ response: Response; exchange: Exchange }> {
+/** Sends `method` to `uri`, following redirects (any 3xx, 304 included) to absolute http(s) URLs that pass the guard, and are at one of `sites`, if they're given. */
+async function request(outbound: Outbound, uri: HttpUri, method: "GET" | "HEAD", sites?: readonly string[]): Promise<{ response: Response; exchange: Exchange }> {
   for (let responses = 0; responses < MAX_RESPONSES; responses++) {
     if (uri.port > 65_535) throw new Error("bad URI");
     // Net::HTTP sends neither the userinfo nor the fragment.
@@ -150,15 +155,15 @@ async function request(outbound: Outbound, uri: HttpUri, method: "GET" | "HEAD")
     const response = await exchange.within(outbound.fetch(sent));
     if (response.status < 300 || response.status >= 400) return { response, exchange };
     discard(response);
-    uri = await redirectTarget(outbound, response.headers.get("Location"));
+    uri = await redirectTarget(outbound, response.headers.get("Location"), sites);
   }
   throw new Error("Opengraph::Fetch::TooManyRedirectsError");
 }
 
-async function redirectTarget(outbound: Outbound, location: string | null): Promise<HttpUri> {
+async function redirectTarget(outbound: Outbound, location: string | null, sites?: readonly string[]): Promise<HttpUri> {
   // A relative Location parses, but isn't an http(s) URL.
   const uri = location === null ? null : parseHttpUri(location);
-  if (!uri) throw new Error("Opengraph::Fetch::RedirectDeniedError");
+  if (!uri || (sites && !isAtSite(uri, sites))) throw new Error("Opengraph::Fetch::RedirectDeniedError");
   await outbound.checkHost(uri.host);
   return uri;
 }
