@@ -338,8 +338,9 @@ function webPartsOf(text: string, fetchable: Fetchable): { images: CardImage[]; 
 }
 
 /**
- * The first web link in Markdown `text`, which an AI app wrote, that may have a preview: one at a site of
- * `sites`, which administrators listed, and not on Ember's own `ownHosts`, as the composer asks for none.
+ * The first web link in Markdown `text`, which an AI app wrote, that may have a preview: one whose page is
+ * at a site of `sites`, which administrators listed, and not on Ember's own `ownHosts`, as the composer
+ * asks for none.
  * What the app read may have been written to mislead it, so an address it made up could carry that to a
  * host of anyone's choosing, as one in an answer could (`fetchableIn`).
  */

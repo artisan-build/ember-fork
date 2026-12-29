@@ -1515,7 +1515,8 @@ with nothing.
   messages to whoever runs that address, with nobody clicking it: list only sites you'd trust with
   them. A site is one host, with or without `www.`. Its other subdomains are listed by themselves, since
   on a host such as `github.io` each is someone else's. A listed site's page that redirects is followed
-  only to sites that are listed too.
+  only to sites that are listed too. Posts on X are read from `fxtwitter.com`, as they are for a link
+  someone pastes, so that's the site to list for them.
 - **Their direct messages and private rooms are theirs to let it into.** The page that asks has a
   box for them, left clear unless they tick it, as Slack's scopes keep direct messages and private
   channels apart from channels. Ticked, the app lists, reads, searches and, if it may send, sends in

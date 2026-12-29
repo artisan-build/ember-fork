@@ -70,6 +70,13 @@ describe("The sites whose links Ember previews in what AI apps send", () => {
     expect(previewSiteOf("www.com")).toBe("www.com");
   });
 
+  it("name themselves, as they're kept, however many times www. comes first", () => {
+    for (const [typed, site] of [["www.www.example.com", "example.com"], ["www.www.com", "www.com"], ["www.example.com", "example.com"], ["www.com", "www.com"]] as const) {
+      expect([typed, previewSiteOf(typed)]).toEqual([typed, site]);
+      expect([site, previewSiteOf(site)]).toEqual([site, site]);
+    }
+  });
+
   it("are never an address, a port, a name in this network, or an address with a user in it", () => {
     for (const typed of ["", "example", "localhost", "127.0.0.1", "http://[::1]/", "example.com:8080", "https://example.com@elsewhere.example/", "ftp://example.com", "exa mple.com"]) expect([typed, previewSiteOf(typed)]).toEqual([typed, null]);
   });

@@ -140,6 +140,29 @@ describe("The sites the Outside AI card previews links to", () => {
     expect(saveButton()).toBeNull();
   });
 
+  it("are only the ones named, not what comes after a comma or semicolon in a page's address", async () => {
+    const { user } = showCard(true);
+
+    await user.type(field(), "https://example.com/?related=one.example,two.example;three.example{Enter}");
+    expect(listed()).toEqual(["example.com"]);
+
+    await user.type(field(), "https://a.example, https://b.example/news; c.example,d.example;e.example{Enter}");
+    expect(listed()).toEqual(["example.com", "a.example", "b.example", "c.example", "d.example", "e.example"]);
+    expect(within(previews()).queryByRole("alert")).toBeNull();
+  });
+
+  it("say to list where Ember reads X's posts too, once X is listed without it", async () => {
+    const { user } = showCard(true);
+    const why = "To preview posts on X, list fxtwitter.com too, which is where Ember reads them.";
+    expect(within(previews()).queryByText(why)).toBeNull();
+
+    await user.type(field(), "x.com{Enter}");
+    expect(within(previews()).getByText(why)).toBeVisible();
+
+    await user.type(field(), "fxtwitter.com{Enter}");
+    expect(within(previews()).queryByText(why)).toBeNull();
+  });
+
   it("are taken off the list by pressing them, the last one too, with nothing to save once they're as kept", async () => {
     const { user, saving } = showCard(true, { sites: ["example.com"] });
 

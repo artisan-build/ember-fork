@@ -1,5 +1,5 @@
 import { useState } from "react";
-import { MAX_PREVIEW_SITES, previewSiteOf } from "@ember/protocol/outside";
+import { MAX_PREVIEW_SITES, previewSiteOf, X_POSTS_SITE } from "@ember/protocol/outside";
 import { Switch } from "@/components/ui/switch";
 import { useMounted } from "@/hooks/use-mounted";
 import { changeOutsideAi, isSignedOut } from "@/lib/api";
@@ -30,6 +30,10 @@ export const PREVIEW_SITES_EXPLAINED =
   "Ember previews a link an AI app sends only when it's to a site you list here. Previewing opens the link, and an app misled by something it read could put private messages in one, so list only sites you trust.";
 
 const TOO_MANY_SITES = `Ember previews links to at most ${MAX_PREVIEW_SITES} sites.`;
+
+/** X's own sites, whose posts Ember reads from another, and what the card says while one is listed without that. */
+const X_SITES = ["x.com", "twitter.com"];
+const LIST_X_POSTS = `To preview posts on X, list ${X_POSTS_SITE} too, which is where Ember reads them.`;
 
 interface Props {
   /** Whether AI apps may connect. */
@@ -90,6 +94,7 @@ function SitesPreviewed({ sites, save }: { sites: string[]; save: Props["savePre
   // The sites as changed, or null while they're as kept.
   const [draft, setDraft] = useState<string[] | null>(null);
   const [saving, setSaving] = useState(false);
+  const listed = draft ?? sites;
 
   const saveDraft = () => {
     if (draft === null) return;
@@ -114,7 +119,7 @@ function SitesPreviewed({ sites, save }: { sites: string[]; save: Props["savePre
         id="preview_site"
         label="Add a site"
         listLabel="Sites to preview"
-        listed={draft ?? sites}
+        listed={listed}
         onListed={(changed) => setDraft(sameDomains(changed, sites) ? null : changed)}
         domainOf={previewSiteOf}
         most={MAX_PREVIEW_SITES}
@@ -122,6 +127,7 @@ function SitesPreviewed({ sites, save }: { sites: string[]; save: Props["savePre
         none="No sites yet, so every link an AI app sends shows without a preview."
         disabled={saving}
       />
+      {X_SITES.some((site) => listed.includes(site)) && !listed.includes(X_POSTS_SITE) && <p className={NOTE}>{LIST_X_POSTS}</p>}
       {draft !== null && (
         <div>
           <button type="button" onClick={saveDraft} disabled={saving} className={DOMAIN_LIST_BUTTON}>

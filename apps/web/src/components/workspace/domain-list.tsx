@@ -17,6 +17,16 @@ const CHIP =
 /** What a domain typed is refused for, naming it. */
 const notADomain = (typed: string) => `${typed} isn't a domain, such as example.com.`;
 
+/**
+ * The domains and pages' addresses in `typed`, apart by commas, semicolons or spaces. An address goes on
+ * to the next space, as it can have commas and semicolons in it, but for any it ends with.
+ */
+const wordsIn = (typed: string) =>
+  typed
+    .split(/\s+/)
+    .flatMap((run) => (/[/?#]/.test(run) ? run.replace(/[,;]+$/, "") : run.split(/[,;]+/)))
+    .filter(Boolean);
+
 /** Whether `domains` lists the same domains as `kept`, in the same order. */
 export const sameDomains = (domains: readonly string[], kept: readonly string[]) => domains.length === kept.length && domains.every((domain, index) => domain === kept[index]);
 
@@ -47,10 +57,10 @@ export function DomainList({ id, label, listLabel, listed, onListed, domainOf, m
   const [refusal, setRefusal] = useState<string | null>(null);
   const field = useRef<HTMLInputElement>(null);
 
-  /** Lists each domain typed, apart by commas, semicolons or spaces, keeping in the field any that isn't one. */
+  /** Lists each domain typed, keeping in the field any that isn't one. */
   const add = (event: FormEvent) => {
     event.preventDefault();
-    const words = typed.split(/[\s,;]+/).filter(Boolean);
+    const words = wordsIn(typed);
     const refused = words.filter((word) => domainOf(word) === null);
     const added = [...new Set([...listed, ...words.map(domainOf).filter((domain) => domain !== null)])];
     if (added.length > most) return setRefusal(tooMany);

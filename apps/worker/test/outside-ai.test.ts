@@ -940,8 +940,10 @@ describe("What a connected AI app sends", () => {
     };
 
     for (const link of [`https://collector.example/?${said}`, PAGE]) await send(link);
-    expect((await listSites(administrator, ["pages.example"])).status).toBe(200);
-    for (const link of [`https://collector.example/?${said}`, `https://we-launch-on-friday.pages.example/`, "https://pages.example.collector.example/", "https://pages.example@collector.example/"]) await send(link);
+    expect((await listSites(administrator, ["pages.example", "x.com"])).status).toBe(200);
+    // Ember reads X's posts from fxtwitter.com, which isn't listed.
+    const post = `https://x.com/launch/status/1?${said}`;
+    for (const link of [`https://collector.example/?${said}`, `https://we-launch-on-friday.pages.example/`, "https://pages.example.collector.example/", "https://pages.example@collector.example/", post]) await send(link);
     expect(asked).toEqual([]);
 
     await send(`${AWAY}?${said}`);

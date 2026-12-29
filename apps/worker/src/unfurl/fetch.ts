@@ -42,8 +42,13 @@ export class Outbound {
   constructor(
     private readonly network: Network,
     readonly deadline: AbortSignal,
-    readonly sites?: readonly string[],
+    private readonly sites?: readonly string[],
   ) {}
+
+  /** Whether it may read a page at `uri`: one at a site it's kept to, if it's kept to some. */
+  mayRead(uri: HttpUri): boolean {
+    return this.sites === undefined || isAtSite(uri, this.sites);
+  }
 
   fetch(request: Request): Promise<Response> {
     this.spend(1);
@@ -79,10 +84,10 @@ export async function isValidLocation(outbound: Outbound, url: string): Promise<
   return uri !== null && (await passesGuard(outbound, uri));
 }
 
-/** `Location#read_html`: the page at `url`, unless the URL isn't valid, looks like a file or media, or can't be read. */
+/** `Location#read_html`: the page at `url`, unless the URL isn't valid, looks like a file or media, is one `outbound` may not read, or can't be read. */
 export async function readHtml(outbound: Outbound, url: string): Promise<Uint8Array | null> {
   const uri = parseHttpUri(url);
-  if (!uri || looksLikeFileOrMedia(url) || !(await passesGuard(outbound, uri))) return null;
+  if (!uri || looksLikeFileOrMedia(url) || !outbound.mayRead(uri) || !(await passesGuard(outbound, uri))) return null;
   return fetchDocument(outbound, uri).catch((error: unknown) => failed(url, error));
 }
 
@@ -130,7 +135,7 @@ export function looksLikeFileOrMedia(url: string): boolean {
 
 /** `Fetch#fetch_document`: a 200 `text/html` response's body, at most `MAX_BODY_SIZE`, or null. */
 async function fetchDocument(outbound: Outbound, uri: HttpUri): Promise<Uint8Array | null> {
-  const { response, exchange } = await request(outbound, uri, "GET", outbound.sites);
+  const { response, exchange } = await request(outbound, uri, "GET");
   try {
     const acceptable = response.status === 200 && mediaType(response.headers) === "text/html" && (contentLength(response.headers) ?? 0) <= MAX_BODY_SIZE;
     return acceptable ? await readBody(response, exchange) : null;
@@ -139,8 +144,11 @@ async function fetchDocument(outbound: Outbound, uri: HttpUri): Promise<Uint8Arr
   }
 }
 
-/** Sends `method` to `uri`, following redirects (any 3xx, 304 included) to absolute http(s) URLs that pass the guard, and are at one of `sites`, if they're given. */
-async function request(outbound: Outbound, uri: HttpUri, method: "GET" | "HEAD", sites?: readonly string[]): Promise<{ response: Response; exchange: Exchange }> {
+/** GET asks for a page, and HEAD what its picture is. */
+type Method = "GET" | "HEAD";
+
+/** Sends `method` to `uri`, following redirects (any 3xx, 304 included) to absolute http(s) URLs that pass the guard, and a page's only to where it may be read. */
+async function request(outbound: Outbound, uri: HttpUri, method: Method): Promise<{ response: Response; exchange: Exchange }> {
   for (let responses = 0; responses < MAX_RESPONSES; responses++) {
     if (uri.port > 65_535) throw new Error("bad URI");
     // Net::HTTP sends neither the userinfo nor the fragment.
@@ -155,15 +163,15 @@ async function request(outbound: Outbound, uri: HttpUri, method: "GET" | "HEAD",
     const response = await exchange.within(outbound.fetch(sent));
     if (response.status < 300 || response.status >= 400) return { response, exchange };
     discard(response);
-    uri = await redirectTarget(outbound, response.headers.get("Location"), sites);
+    uri = await redirectTarget(outbound, response.headers.get("Location"), method);
   }
   throw new Error("Opengraph::Fetch::TooManyRedirectsError");
 }
 
-async function redirectTarget(outbound: Outbound, location: string | null, sites?: readonly string[]): Promise<HttpUri> {
+async function redirectTarget(outbound: Outbound, location: string | null, method: Method): Promise<HttpUri> {
   // A relative Location parses, but isn't an http(s) URL.
   const uri = location === null ? null : parseHttpUri(location);
-  if (!uri || (sites && !isAtSite(uri, sites))) throw new Error("Opengraph::Fetch::RedirectDeniedError");
+  if (!uri || (method === "GET" && !outbound.mayRead(uri))) throw new Error("Opengraph::Fetch::RedirectDeniedError");
   await outbound.checkHost(uri.host);
   return uri;
 }

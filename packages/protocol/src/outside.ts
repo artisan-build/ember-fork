@@ -60,6 +60,8 @@ export const MAX_OUTSIDE_ADDRESS_LENGTH = 2048;
 
 /** The most sites administrators can list for the links AI apps send to be previewed. */
 export const MAX_PREVIEW_SITES = 100;
+/** The site Ember reads posts on X from, for their previews, as X's own pages don't have what one shows. */
+export const X_POSTS_SITE = "fxtwitter.com";
 
 export const OUTSIDE_OFF = "Connecting AI apps to Ember is turned off";
 export const OUTSIDE_FORBIDDEN = "Only administrators can change whether AI apps connect";
@@ -167,7 +169,8 @@ export interface PreviewSites {
 export function previewSiteOf(text: string): string | null {
   const typed = text.trim().replace(/^https?:\/\//i, "");
   const host = emailDomainOf(typed.replace(/[/?#].*$/s, ""));
-  return host === null ? null : (emailDomainOf(host.replace(/^www\./, "")) ?? host);
+  // www.com keeps its own, as "com" names no site.
+  return host && host.replace(/^(?:www\.)+(?=[^.]+\.)/, "");
 }
 
 /** The sites a request lists to preview, each as `previewSiteOf` has it and once, or why they're refused. */
