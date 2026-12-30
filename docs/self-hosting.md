@@ -1508,6 +1508,15 @@ with nothing.
   it as sent by an app. It mentions nobody and goes to no bot, so it calls neither @ember, an agent
   nor a bot's webhook, even in a direct message with one, and one person's apps send at most 20
   messages a minute between them. An app that asks for nothing by name only reads.
+- **Its links show plain, unless they're to a site administrators list** under **Link previews** on the
+  Outside AI card. The first link to one gets a preview below the message, as a link someone pastes
+  does. No site is listed until an administrator lists one, and up to 100 can be. Ember opens a link to
+  preview it, and an app can be misled by what it reads, so one it was led to write could carry private
+  messages to whoever runs that address, with nobody clicking it: list only sites you'd trust with
+  them. A site is one host, with or without `www.`. Its other subdomains are listed by themselves, since
+  on a host such as `github.io` each is someone else's. A listed site's page that redirects is followed
+  only to sites that are listed too. Posts on X are read from `fxtwitter.com`, as they are for a link
+  someone pastes, so that's the site to list for them.
 - **Their direct messages and private rooms are theirs to let it into.** The page that asks has a
   box for them, left clear unless they tick it, as Slack's scopes keep direct messages and private
   channels apart from channels. Ticked, the app lists, reads, searches and, if it may send, sends in
@@ -2030,6 +2039,8 @@ What a self-hoster should know, beyond keeping the setup password and link to th
 - While [Outside AI](#outside-ai) is on, an AI app someone connects sees the open rooms they're in,
   and their direct messages and private rooms only if they tick those, and writes as them if they
   let it send, until they disconnect it on their profile, and whoever runs that app can read it too.
+  Ember opens the links it sends, to preview them, only at the sites an administrator lists, as one it
+  was misled into writing could carry what it read there.
   The page that asks them names the site their browser goes back to, since anyone can register an app
   under any name.
 - `/api/health` tells strangers only whether Ember is up; administrators and whoever sends the
