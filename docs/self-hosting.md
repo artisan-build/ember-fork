@@ -2067,9 +2067,10 @@ pages had them in October 2026:
 - **Workers Paid** costs $5 a month for the whole Cloudflare account, not per person. Its allowances
   are monthly and far larger, such as 50 million rows written a month, and use past them is billed at
   Cloudflare's rates.
-- **Files** go to R2, which stores 10 GB a month free, then charges $0.015 per GB a month, and never
-  charges for downloads. Cloudflare Images makes the previews of 5,000 pictures a month free, where
-  uploaders' browsers sent none, and on its Paid plan charges $0.50 per 1,000 after that, as
+- **Files** go to R2, which stores 10 GB a month free, then charges $0.0185 per GB a month, as its page
+  had it in December 2026, or $0.015 until March 15, 2027 on an account that turned R2 on before 2027,
+  and never charges for downloads. Cloudflare Images makes the previews of 5,000 pictures a month free,
+  where uploaders' browsers sent none, and on its Paid plan charges $0.50 per 1,000 after that, as
   [Files](#files) says.
 - **Email**, if Ember sends it: Resend's free plan sends 3,000 emails a month, at most 100 a day, and
   Cloudflare Email Service includes 3,000 a month on Workers Paid, as [Sending email](#sending-email)
