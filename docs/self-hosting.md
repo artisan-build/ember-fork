@@ -1954,7 +1954,7 @@ What a self-hoster should know, beyond keeping the setup password and link to th
 - A file and its preview open only for someone signed in who's in the file's room, as Slack's do:
   anyone else is sent to sign in, or finds nothing there, and a link taken elsewhere opens for nobody
   else. A browser keeps a copy for up to an hour, for its own session alone, so someone taken out of a
-  room can still see a file their browser kept until then. Addresses from before this release, of the
+  room can still see a file their browser kept until then. Addresses from before Ember 0.8, of the
   form `/files/<key>/<signature>/<name>`, open nothing. A bot, which has no session, is given its rooms'
   files at addresses of their own, with the messages its webhook is sent and those the bot API
   answers, each with a key that opens that file alone, for as long as the bot's key, or its webhook's
