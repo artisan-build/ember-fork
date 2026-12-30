@@ -162,8 +162,7 @@ describe("Tier 4 Scenario 2: File Uploads, Multipart Streaming, Byte-Range Servi
     });
     expect(m3.attachment.previewUrl).toBeTruthy();
 
-    const anon = server.createClient();
-    const autoPreviewRes = await anon.get(m3.attachment.previewUrl!);
+    const autoPreviewRes = await ada.client.get(m3.attachment.previewUrl!);
     expect(autoPreviewRes.status).toBe(200);
     expect(autoPreviewRes.headers.get("content-type")).toBe("image/webp");
     const autoPreviewBytes = new Uint8Array(await autoPreviewRes.arrayBuffer());
@@ -173,7 +172,7 @@ describe("Tier 4 Scenario 2: File Uploads, Multipart Streaming, Byte-Range Servi
     expect(webpDims!.height).toBe(800);
 
     // 4. HTTP serving, ranges, caching & header hygiene checks.
-    const headM2 = await anon.head(m2.attachment.url);
+    const headM2 = await ada.client.head(m2.attachment.url);
     expect(headM2.status).toBe(200);
     expect(headM2.headers.get("content-length")).toBe(String(bigSize));
     const lastModified = headM2.headers.get("last-modified");
@@ -182,18 +181,18 @@ describe("Tier 4 Scenario 2: File Uploads, Multipart Streaming, Byte-Range Servi
     expect(headM2.headers.get("x-version")).toBeNull();
     expect((await headM2.arrayBuffer()).byteLength).toBe(0);
 
-    const fullM2 = await anon.get(m2.attachment.url);
+    const fullM2 = await ada.client.get(m2.attachment.url);
     expect(fullM2.status).toBe(200);
     const fullM2Bytes = new Uint8Array(await fullM2.arrayBuffer());
     expect(Buffer.compare(fullM2Bytes, big)).toBe(0);
 
-    const downloadM2 = await anon.get(m2.attachment.downloadUrl);
+    const downloadM2 = await ada.client.get(m2.attachment.downloadUrl);
     expect(downloadM2.status).toBe(200);
     expect(downloadM2.headers.get("content-disposition") ?? "").toMatch(/^attachment/i);
     await downloadM2.body?.cancel();
 
     // Single Range crossing the 10 MiB part boundary.
-    const boundaryRange = await anon.getRange(m2.attachment.url, "bytes=10485750-10485779");
+    const boundaryRange = await ada.client.getRange(m2.attachment.url, "bytes=10485750-10485779");
     expect(boundaryRange.status).toBe(206);
     expect(boundaryRange.headers.get("content-range")).toBe(`bytes 10485750-10485779/${bigSize}`);
     expect(
@@ -201,7 +200,7 @@ describe("Tier 4 Scenario 2: File Uploads, Multipart Streaming, Byte-Range Servi
     ).toBe(0);
 
     // Multi-range multipart/byteranges.
-    const multiRes = await anon.getRange(m2.attachment.url, "bytes=0-9, 10485760-10485769");
+    const multiRes = await ada.client.getRange(m2.attachment.url, "bytes=0-9, 10485760-10485769");
     expect(multiRes.status).toBe(206);
     const multiCt = multiRes.headers.get("content-type") ?? "";
     expect(multiCt.startsWith("multipart/byteranges; boundary=")).toBe(true);
@@ -211,21 +210,21 @@ describe("Tier 4 Scenario 2: File Uploads, Multipart Streaming, Byte-Range Servi
     expect(Buffer.compare(multiParts[1]!.body, big.subarray(10485760, 10485770))).toBe(0);
 
     // Conditional Last-Modified / If-Modified-Since -> 304.
-    const condRes = await anon.get(m2.attachment.url, {
+    const condRes = await ada.client.get(m2.attachment.url, {
       headers: { "If-Modified-Since": lastModified! },
     });
     expect(condRes.status).toBe(304);
     expect((await condRes.arrayBuffer()).byteLength).toBe(0);
 
     // Unsatisfiable range -> 416.
-    const unsatRes = await anon.getRange(m2.attachment.url, "bytes=99999999-");
+    const unsatRes = await ada.client.getRange(m2.attachment.url, "bytes=99999999-");
     expect(unsatRes.status).toBe(416);
     await unsatRes.body?.cancel();
 
     // Tampered HMAC signature -> 404.
-    const m1KeySegment = m1.attachment.url.split("/")[2] ?? "invalid";
-    const tampered = await anon.get(
-      `/files/${encodeURIComponent(m1KeySegment)}/badsignature0000000000/diagram.png`,
+    const [, , m1RoomSegment, m1KeySegment] = m1.attachment.url.split("/");
+    const tampered = await ada.client.get(
+      `/files/${m1RoomSegment}/${m1KeySegment}/badsignature0000000000/diagram.png`,
     );
     expect(tampered.status).toBe(404);
     await tampered.body?.cancel();
@@ -233,15 +232,15 @@ describe("Tier 4 Scenario 2: File Uploads, Multipart Streaming, Byte-Range Servi
     // 5. Cold restart against the SAME file: DBs & DiskFileStore directory.
     await server.restart();
 
-    const m1After = await anon.get(m1.attachment.url);
+    const m1After = await ada.client.get(m1.attachment.url);
     expect(m1After.status).toBe(200);
     expect(Buffer.compare(new Uint8Array(await m1After.arrayBuffer()), png1)).toBe(0);
 
-    const m1PrevAfter = await anon.get(m1.attachment.previewUrl!);
+    const m1PrevAfter = await ada.client.get(m1.attachment.previewUrl!);
     expect(m1PrevAfter.status).toBe(200);
     expect(Buffer.compare(new Uint8Array(await m1PrevAfter.arrayBuffer()), thumb1)).toBe(0);
 
-    const m2RangeAfter = await anon.getRange(m2.attachment.url, "bytes=10485750-10485779");
+    const m2RangeAfter = await ada.client.getRange(m2.attachment.url, "bytes=10485750-10485779");
     expect(m2RangeAfter.status).toBe(206);
     expect(
       Buffer.compare(
@@ -250,7 +249,7 @@ describe("Tier 4 Scenario 2: File Uploads, Multipart Streaming, Byte-Range Servi
       ),
     ).toBe(0);
 
-    const m3PrevAfter = await anon.get(m3.attachment.previewUrl!);
+    const m3PrevAfter = await ada.client.get(m3.attachment.previewUrl!);
     expect(m3PrevAfter.status).toBe(200);
     expect(m3PrevAfter.headers.get("content-type")).toBe("image/webp");
     expect(Buffer.compare(new Uint8Array(await m3PrevAfter.arrayBuffer()), autoPreviewBytes)).toBe(0);
@@ -265,8 +264,8 @@ describe("Tier 4 Scenario 2: File Uploads, Multipart Streaming, Byte-Range Servi
     await pollUntil(
       async () => {
         const [fRes, pRes] = await Promise.all([
-          anon.get(m1.attachment.url),
-          anon.get(m1.attachment.previewUrl!),
+          ada.client.get(m1.attachment.url),
+          ada.client.get(m1.attachment.previewUrl!),
         ]);
         await fRes.body?.cancel();
         await pRes.body?.cancel();
@@ -282,9 +281,9 @@ describe("Tier 4 Scenario 2: File Uploads, Multipart Streaming, Byte-Range Servi
     await pollUntil(
       async () => {
         const [r2, r3, p3] = await Promise.all([
-          anon.get(m2.attachment.url),
-          anon.get(m3.attachment.url),
-          anon.get(m3.attachment.previewUrl!),
+          ada.client.get(m2.attachment.url),
+          ada.client.get(m3.attachment.url),
+          ada.client.get(m3.attachment.previewUrl!),
         ]);
         await r2.body?.cancel();
         await r3.body?.cancel();

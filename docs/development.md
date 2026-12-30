@@ -83,7 +83,8 @@ break what's already out:
 - The Workspace's methods that rooms and the Worker call, such as `reportHuddle` and `pastHuddles`.
 
 The addresses of links shared before, `/huddles`, `/rooms/<id>/huddle` and `#huddles-settings`, still
-open what's at `/hangs`, `/rooms/<id>/hang` and `#hangs-settings` now.
+open what's at `/hangs`, `/rooms/<id>/hang` and `#hangs-settings` now, and the `/huddle` command, as
+Slack calls it, runs `/hang`.
 
 ## Browser tests
 
@@ -93,7 +94,9 @@ open what's at `/hangs`, `/rooms/<id>/hang` and `#hangs-settings` now.
 from `e2e/projects/` and its specs under `e2e/tests/<suite>/`. The fixtures have Playwright send a
 test's request again, once, should its connection be reset: `wrangler dev` closes a connection that
 has been idle for five seconds, and a request sent at that moment, on one Playwright kept open, is
-lost before the server reads it.
+lost before the server reads it. `wrangler dev` also waits for the disk as it writes, holding every
+other request meanwhile, so CI keeps `e2e/.wrangler` in memory: a disk busy for a few seconds would
+otherwise hold a page for longer than its test waits.
 
 ```sh
 pnpm --filter @ember/e2e exec playwright install chromium   # once

@@ -234,7 +234,7 @@ describe("Tier 3 Pairwise 7: Env.HOST + DirectUploadPlanner + CSP connect-src Fi
       byteSize: png.byteLength,
     });
 
-    const servedPng = await server.createClient().get(singleDone.data.attachment.url);
+    const servedPng = await ada.client.get(singleDone.data.attachment.url);
     expect(servedPng.status).toBe(200);
     expect(servedPng.headers.get("content-type")).toBe("image/png");
     await servedPng.body?.cancel();
@@ -291,7 +291,7 @@ describe("Tier 3 Pairwise 7: Env.HOST + DirectUploadPlanner + CSP connect-src Fi
       parts: receipts,
     });
     expect(mpDone.data.attachment.byteSize).toBe(multipartBody.byteLength);
-    const servedMp = await server.createClient().get(mpDone.data.attachment.url);
+    const servedMp = await ada.client.get(mpDone.data.attachment.url);
     expect(servedMp.status).toBe(200);
     expect(Buffer.compare(new Uint8Array(await servedMp.arrayBuffer()), multipartBody)).toBe(0);
 

@@ -17,6 +17,7 @@ import { endHang, heardSounds, joinedHang, showHang, tellOfHang, type HangContro
 import { loadPage } from "@/lib/page";
 import { badgeTheApp } from "@/test-badge";
 import { inTheDesktopApp } from "@/test-desktop-app";
+import { inAMacBrowser } from "@/test-mac-browser";
 import { PUSH_ON } from "@/test-push";
 import { startedWithout } from "./new-direct-dialog";
 import { Workspace, loadPageAhead } from "./workspace";
@@ -65,6 +66,7 @@ const workspaceSettings: WorkspaceSettings = {
   assistant: null,
   huddles: null,
   outsideAi: false,
+  outsidePreviewSites: [],
   cloudflareAccountId: null,
   email: { provider: "cloudflare", resendKey: null, cloudflare: true, from: null },
   invitations: [],
@@ -149,13 +151,14 @@ class WorkspaceSocket extends QuietSocket {
 }
 
 /** The workspace at `path`, for `me`, in a workspace that's as one is before first run unless `account` says how it is. */
-function showWorkspace(path = "/", me = ada, account?: Account) {
+function showWorkspace(path = "/", me = ada, account?: Account, { emailConfigured = true }: { emailConfigured?: boolean } = {}) {
   const [onAccountChanged, onSignOut, onSessionChanged] = [vi.fn(), vi.fn(), vi.fn()];
   history.replaceState(null, "", path);
   const workspace = (
     <Workspace
       me={me}
       workspaceName="Analytical Engines"
+      emailConfigured={emailConfigured}
       onAccountChanged={onAccountChanged}
       onSignOut={onSignOut}
       onDeleteAccount={vi.fn()}
@@ -1138,7 +1141,7 @@ describe("New releases", () => {
 
   it("leaves Admin unmarked while this is the newest release, or GitHub didn't say, as General says", async () => {
     for (const [newest, says] of [
-      [{ release: "0.1", version: "0.1.0", notes: NOTES, newer: false }, "This is the newest release."],
+      [{ release: "0.1", version: "0.1.0", notes: NOTES, newer: false }, "You are current with the latest public released build."],
       [null, "GitHub didn't say whether a newer release is out."],
     ] as const) {
       const idle = idleCallbacks();
@@ -1415,7 +1418,11 @@ describe("Top bar", () => {
     const layout = bar().parentElement!;
     expect([...layout.children].slice(0, 2)).toEqual([screen.getByRole("link", { name: /^Skip to/ }), bar()]);
     expect(layout).toHaveClass("flex", "h-dvh", "flex-col");
-    expect(bar().nextElementSibling).toHaveClass("grid", "min-h-0", "flex-1");
+    // The desktop app's title bar, in its place where it's left out.
+    const titleBar = bar().nextElementSibling!;
+    expect(titleBar).toHaveAttribute("aria-hidden", "true");
+    expect(titleBar).toHaveClass("hidden", "h-title-bar", "no-top-bar:block");
+    expect(titleBar.nextElementSibling).toHaveClass("grid", "min-h-0", "flex-1");
   });
 });
 
@@ -1723,6 +1730,43 @@ describe("Conversations sidebar", () => {
     expect(await roomHeading()).toHaveTextContent("random");
     const sidebar = screen.getAllByRole("region", { name: "Rooms" })[0]!;
     expect(within(sidebar).getByRole("link", { name: /random/ })).toHaveAttribute("aria-current", "page");
+  });
+});
+
+describe("Get the App", () => {
+  /** The offer of the Mac app within `element`, whose own tests are in get-the-app.test.tsx. */
+  const offerIn = (element: HTMLElement) => within(element).queryByRole("region", { name: "Ember for Mac" });
+
+  it("is at the foot of the conversations on a Mac, and never in the drawer that holds them on phones", async () => {
+    inAMacBrowser();
+    const { user } = showWorkspace("/rooms/general");
+    await roomHeading();
+    const conversations = screen.getByRole("complementary", { name: "Conversations" });
+    expect(offerIn(conversations)).toHaveTextContent("Analytical Engines in your Dock");
+    expect(conversations.lastElementChild).toBe(offerIn(conversations));
+
+    await user.click(screen.getByRole("button", { name: "Open conversations" }));
+    expect(offerIn(screen.getByRole("dialog", { name: "Conversations" }))).not.toBeInTheDocument();
+  });
+
+  it("still gives the address to enter in the app once they're back from community settings, whose links take the conversations' place", async () => {
+    inAMacBrowser();
+    const { user } = showWorkspace("/rooms/general");
+    await roomHeading();
+    const offer = () => offerIn(screen.getByRole("complementary", { name: "Conversations" }));
+    const link = within(offer()!).getByRole("link", { name: "Get the App" });
+    // jsdom has no way to follow it.
+    link.addEventListener("click", (event) => event.preventDefault());
+    await user.click(link);
+    expect(offer()).toHaveTextContent("When Ember opens, enter this address.");
+
+    await user.click(within(screen.getByRole("navigation", { name: "Workspace" })).getByRole("link", { name: "Workspace" }));
+    await communitySettings();
+    expect(screen.queryByRole("complementary", { name: "Conversations" })).not.toBeInTheDocument();
+    await user.click(screen.getByRole("link", { name: "Go Back" }));
+    expect(await roomHeading()).toHaveTextContent("general");
+    expect(offer()).toHaveTextContent("When Ember opens, enter this address.");
+    expect(within(offer()!).getByRole("link", { name: "Intel Mac? Get this one instead" })).toBeInTheDocument();
   });
 });
 
@@ -2405,6 +2449,7 @@ describe("Agent pages", () => {
     welcomes: true,
     avatarUrl: "/users/ember.abc/avatar?v=20261101120000",
     avatar: false,
+    avatarResized: false,
   };
   const recap: AgentSettings = {
     id: "a1",
@@ -2425,6 +2470,7 @@ describe("Agent pages", () => {
     levels: { thinking: "low", length: "medium" },
     thinkingLevels: [...THINKING_LEVELS],
     avatar: false,
+    avatarResized: false,
     changedBy: { id: ada.id, name: ada.name },
     changedAt: "2026-11-09T12:00:00.000Z",
   };
@@ -2574,6 +2620,30 @@ describe("App icon badge", () => {
     expect(location.pathname).toBe("/rooms/random");
   });
 
+  it("closes the notifications of a room once it's read, here or on another device, and not before", async () => {
+    const shown = (path: string) => {
+      const notification = { data: { path, badge: 1 }, closed: false, close: () => void (notification.closed = true) };
+      return notification;
+    };
+    const [random, design] = [shown("/rooms/random"), shown("/rooms/design")];
+    Object.defineProperty(navigator, "serviceWorker", { value: { getRegistration: async () => ({ getNotifications: async () => [random, design] }) }, configurable: true });
+    try {
+      vi.stubGlobal("WebSocket", WorkspaceSocket);
+      serve({ "GET /api/sidebar": () => Response.json(roomList(rooms.map((r) => (r.id === "random" ? { ...r, unread: true, unreadSince: NOON } : r)))) });
+      showWorkspace("/rooms/general");
+      await roomHeading();
+      await workspaceSends({ type: "room.unread", roomId: "general", at: NOON });
+      expect(random.closed).toBe(false);
+
+      // Read on the laptop, it goes from the phone's notifications too.
+      await workspaceSends({ type: "room.read", roomId: "random" });
+      await waitFor(() => expect(random.closed).toBe(true));
+      expect(design.closed).toBe(false);
+    } finally {
+      Reflect.deleteProperty(navigator, "serviceWorker");
+    }
+  });
+
   it("leaves the badge as it is until the list has come, as a push may have set it", async () => {
     const badges = badgeTheApp();
     serve({ "GET /api/sidebar": () => new Promise<Response>(() => {}) });
@@ -2639,6 +2709,31 @@ describe("Community settings page", () => {
     expect(sectionMarked()).toHaveTextContent("Rooms and permissions");
     expect(screen.queryByRole("complementary", { name: "Conversations" })).not.toBeInTheDocument();
     expect(railCurrent()).toEqual(["Workspace"]);
+  });
+
+  it("shows settings notifications across Admin tabs when email isn't set up, and hides them for members", async () => {
+    const admin = { ...ada, administrator: true };
+    serve({
+      "GET /api/account": () => Response.json({ ...workspaceSettings, canAdminister: true }),
+      "GET /api/bots": () => Response.json({ bots: [] }),
+    });
+    const { user, unmount } = showWorkspace("/account/edit", admin, undefined, { emailConfigured: false });
+    const notifications = await screen.findByRole("region", { name: "Settings notifications" });
+    expect(notifications).toHaveTextContent("Email isn't set up");
+    expect(within(notifications).getByRole("link", { name: "Set up email" })).toHaveAttribute("href", "/account/edit#email-settings");
+
+    await user.click(within(settingsNavigation()).getByRole("link", { name: "Chat bots" }));
+    const onBots = await screen.findByRole("region", { name: "Settings notifications" });
+    expect(onBots).toHaveTextContent("Email isn't set up");
+    await user.click(within(onBots).getByRole("link", { name: "Set up email" }));
+    expect(location.pathname + location.hash).toBe("/account/edit#email-settings");
+    expect(within(screen.getByRole("region", { name: "Settings notifications" })).queryByRole("link", { name: "Set up email" })).not.toBeInTheDocument();
+    unmount();
+
+    // Non-admin members never see the administrator settings notifications strip.
+    showWorkspace("/account/edit", ada, undefined, { emailConfigured: false });
+    await communitySettings();
+    expect(screen.queryByRole("region", { name: "Settings notifications" })).not.toBeInTheDocument();
   });
 });
 

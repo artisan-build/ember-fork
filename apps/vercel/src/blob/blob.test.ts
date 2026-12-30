@@ -553,16 +553,28 @@ describe("VercelBlobFileStore & VercelBlobDirectUploadPlanner", () => {
     expect(await fileStore.head(`previews/${upload.id}`)).toBeNull();
     expect(await fileStore.get(`previews/${upload.id}`)).toBeNull();
 
-    // 6. Serve the file with a Range request: response carries verified headers AND a lazy
-    //    zero-copy BlobStreamDescriptor without touching Private Blob bytes on the Daemon!
+    // 6. Files are private to their room: signed out, the browser is sent to sign in, with nothing
+    //    for the Gateway to stream from Private Blob.
+    const fileUrl = `https://ember.example.test${message.attachment!.url}`;
     mock.resetReadCounter();
-    const serveRes = await host.fetch(`https://ember.example.test${message.attachment!.url}`, {
-      headers: { Range: "bytes=0-7" },
+    const signedOutRes = await host.fetch(fileUrl);
+    expect(signedOutRes.status).toBe(302);
+    expect(signedOutRes.headers.get("Location")).toBe("https://ember.example.test/session/new");
+    expect(getBlobStreamDescriptor(signedOutRes.body)).toBeNull();
+    expect(mock.readFetches).toBe(0);
+
+    // 7. Serve the file with a Range request: response carries verified headers AND a lazy
+    //    zero-copy BlobStreamDescriptor without touching Private Blob bytes on the Daemon!
+    const serveRes = await host.fetch(fileUrl, {
+      headers: { Cookie: cookie, Range: "bytes=0-7" },
     });
     expect(serveRes.status).toBe(206);
     expect(serveRes.headers.get("Content-Type")).toBe("image/png");
     expect(serveRes.headers.get("Content-Range")).toBe(`bytes 0-7/${TINY_PNG.byteLength}`);
     expect(serveRes.headers.get("Content-Disposition")).toContain('filename="photo.png"');
+    // Only this session's browser may keep it, so Vercel's CDN never does.
+    expect(serveRes.headers.get("Cache-Control")).toContain("private");
+    expect(serveRes.headers.get("Vary")).toContain("Cookie");
 
     const streamDesc = getBlobStreamDescriptor(serveRes.body);
     expect(streamDesc).toEqual({
@@ -577,7 +589,7 @@ describe("VercelBlobFileStore & VercelBlobDirectUploadPlanner", () => {
     expect(Buffer.from(headBytes).equals(TINY_PNG.subarray(0, 8))).toBe(true);
     expect(mock.readFetches).toBe(1);
 
-    // 7. Valid direct preview uploaded BEFORE `/complete` IS preserved (not tombstoned) and servable.
+    // 8. Valid direct preview uploaded BEFORE `/complete` IS preserved (not tombstoned) and servable.
     const start2 = await host.fetch(`https://ember.example.test/api/rooms/${roomId}/uploads`, {
       method: "POST",
       headers: {
@@ -624,7 +636,9 @@ describe("VercelBlobFileStore & VercelBlobDirectUploadPlanner", () => {
     expect(msg2.attachment?.previewUrl).toBeTruthy();
 
     mock.resetReadCounter();
-    const previewRes = await host.fetch(`https://ember.example.test${msg2.attachment!.previewUrl!}`);
+    const previewRes = await host.fetch(`https://ember.example.test${msg2.attachment!.previewUrl!}`, {
+      headers: { Cookie: cookie },
+    });
     expect(previewRes.status).toBe(200);
     expect(previewRes.headers.get("Content-Type")).toBe("image/png");
     expect(getBlobStreamDescriptor(previewRes.body)).not.toBeNull();
@@ -632,7 +646,7 @@ describe("VercelBlobFileStore & VercelBlobDirectUploadPlanner", () => {
     const previewBytes = new Uint8Array(await previewRes.arrayBuffer());
     expect(Buffer.from(previewBytes).equals(TINY_PNG)).toBe(true);
 
-    // 8. 0-byte files cleanly fall back to `null` (server-proxied path).
+    // 9. 0-byte files cleanly fall back to `null` (server-proxied path).
     expect(
       await directUploads.plan({
         key: "empty1",

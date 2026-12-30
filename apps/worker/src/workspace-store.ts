@@ -80,12 +80,13 @@ import {
 import type { AgentAccess, AgentProfile, AgentRoom } from "@ember/protocol/agents";
 import type { AppId } from "@ember/protocol/apps";
 import { ALL_HANG_SOUNDS, DEFAULT_HANG_VIDEO, isHangVideoQuality, PAST_HANGS_LISTED, type HangSoundChanges, type HangSounds, type HangVideoQuality, type LiveHang, type PastHang } from "@ember/protocol/hangs";
+import { previewSiteOf } from "@ember/protocol/outside";
 import { DEFAULT_GROUPS_CLAIM, DEFAULT_SSO_NAME } from "@ember/protocol/sso";
 import { SPECIAL_MENTIONS, type SpecialMention } from "@ember/richtext";
 import { statement, type Db, type Statement } from "./db";
 import type { StoredPicture } from "./files/pictures";
 import { INVITATION_TTL_SECONDS, invitationPayload, messagePayload, type PushPayload } from "./push/payload";
-import { ADDRESS_TAG_PREFIX, EVERYONE, OPEN_ROOMS_ONLY, SESSION_TAG_PREFIX, taggedAddress, type Revocation } from "./revocations";
+import { ADDRESS_TAG_PREFIX, CLAIM_TAG_PREFIX, CONNECTION_TAG_PREFIX, EVERYONE, OPEN_ROOMS_ONLY, SESSION_TAG_PREFIX, taggedAddress, type Revocation } from "./revocations";
 import type { HangChange, PushedMessage, RoomEvent } from "./room-log";
 import { readersOf, type RoomReaders } from "./search-words";
 
@@ -184,6 +185,8 @@ export interface JoinableAccount extends Omit<Account, "logo" | "huddles"> {
   sso: SavedSso | null;
   /** Whether AI apps may connect to Ember as the people in it, which an administrator turns on. Off until one does. */
   outsideAi: boolean;
+  /** The sites whose links Ember previews in what AI apps send, as `previewSiteOf` has them, whether AI apps may connect or not. */
+  outsidePreviewSites: string[];
   /** Where a deploy puts Ember, as the latest page opened there told it, or null until one has (`EmberAddresses.deployed`). */
   deployedAddress: string | null;
   /** The custom domains Ember has moved away from, newest first, which may still reach it (`EmberAddresses.others`). */
@@ -367,6 +370,8 @@ export interface DirectoryEntry extends User {
   role: Role;
   status: UserStatus;
   updatedAt: string;
+  /** Whether their uploaded avatar inverts its colors in dark mode. */
+  avatarInvertDark: boolean;
   /** Whether they're an AI agent, @ember or one an administrator made, deleted ones too. */
   agent: boolean;
   /**
@@ -410,14 +415,19 @@ export interface AssistantPicks {
   model: string | null;
 }
 
-/** Someone who signs in with a Memberful account, which no account here is linked to yet. */
+/** Which kind of email an address's hourly request count is for, each counted apart from the others. */
+export type EmailRequestKind = "join" | "password_reset" | "memberful_code" | "memberful_connection_code";
+
+/** Someone who signs in with an account elsewhere, which no account here is linked to yet. */
 export interface NewLinkedPerson {
   id: UserId;
   name: string;
   /** The username they start with, or null for none. */
   username: string | null;
-  /** Their Memberful account's email address, or null for one Ember can't keep. */
+  /** Their account's email address, or null for one Ember can't keep. */
   emailAddress: string | null;
+  /** Whether the address was proven theirs, by the provider or a code Ember emailed to it. */
+  emailVerified?: boolean;
 }
 
 /**
@@ -525,6 +535,7 @@ export interface SavedPasswordReset {
   codeDigest: string;
   emailAddress: string;
   passwordDigest: string;
+  countedSince: string;
   createdAt: string;
   expiresAt: string;
 }
@@ -537,6 +548,7 @@ export interface SavedMemberfulCode {
   emailAddress: string;
   codeDigest: string;
   site: string;
+  countedSince: string;
   createdAt: string;
   expiresAt: string;
 }
@@ -547,6 +559,15 @@ export interface SavedMemberfulCode {
  * it connects, with the digest of the password that checked out as they asked for it.
  */
 export type SavedMemberfulConnectionCode = SavedMemberfulCode & Connecting;
+
+/** Why an account elsewhere wasn't linked to whoever here has its email address (`whyEmailUnlinked`), as the log says. */
+export type EmailUnlinked =
+  | "several people have it"
+  | "an administrator has it"
+  | "its account can't have one connected"
+  | "its account is connected to another there"
+  | "its account never proved it theirs"
+  | "nothing kept it from linking";
 
 /** What trying a code to connect a Memberful account answers: its digest, the site it was emailed for, and the password it goes with. */
 export interface TriedMemberfulConnectionCode {
@@ -587,13 +608,15 @@ export interface StoredBot extends DirectoryEntry {
  * null while it's in every open room, as its edit page shows it.
  */
 export interface StoredBotSettings extends StoredBot {
+  avatar: StoredPicture | null;
   webhookUrl: string | null;
   pickedRooms: BotRoom[] | null;
 }
 
 /**
  * A bot to add: its id, name and token, where its webhook delivers, or null for nowhere, its avatar, or
- * null for none, and the open rooms it's kept to, or null for every open room.
+ * null for none, whether its avatar inverts in dark mode, and the open rooms it's kept to, or null for
+ * every open room.
  */
 export interface NewStoredBot {
   id: UserId;
@@ -601,6 +624,7 @@ export interface NewStoredBot {
   token: string;
   webhookUrl: string | null;
   avatar: StoredPicture | null;
+  avatarInvertDark: boolean;
   rooms: RoomId[] | null;
 }
 
@@ -674,14 +698,16 @@ export interface NewStoredAgent extends AgentSetup {
   access: AgentAccess;
   rooms: RoomId[] | null;
   avatar: StoredPicture | null;
+  avatarInvertDark: boolean;
   createdBy: UserId;
 }
 
 /**
  * A change to an agent by `changedBy`: its new name, if it has one, its setup as it is then, who can ask
  * it then, if that changed, the open rooms it's in then, or null for every one, if they changed, and its
- * new avatar, or none, if that changed, with the key of the one it had, for R2 to delete at `dueAt`. One
- * only administrators' direct messages reach from then on leaves every room, whatever `rooms` says.
+ * new avatar, or none, if that changed, with the key of the one it had, for R2 to delete at `dueAt`, and
+ * whether its avatar inverts in dark mode, if that changed. One only administrators' direct messages
+ * reach from then on leaves every room, whatever `rooms` says.
  */
 export interface StoredAgentChange {
   name?: string;
@@ -689,6 +715,7 @@ export interface StoredAgentChange {
   access?: AgentAccess;
   rooms?: RoomId[] | null;
   avatar?: { avatar: StoredPicture | null; previous: string | null; dueAt: number };
+  avatarInvertDark?: boolean;
   changedBy: UserId;
 }
 
@@ -1117,69 +1144,97 @@ const SPEND_EMAIL_LINKS = `DELETE FROM email_links WHERE kind IN (${INVITATION},
 const FORGET_EXPIRED_EMAIL_DOMAIN_LINKS = `DELETE FROM email_links WHERE kind = ${EMAIL_DOMAIN} AND expires_at <= ?1`;
 
 /** Forgets the counts of the times addresses were asked for whose hour began at ?1 or before. */
-const FORGET_EMAIL_LINK_REQUESTS = `DELETE FROM email_link_requests WHERE counted_since <= ?1`;
+const FORGET_EMAIL_REQUEST_BUCKETS = `DELETE FROM email_request_buckets WHERE counted_since <= ?1`;
 
 /**
- * Counts a time the address ?1 was asked for, at ?2, answering how many it's had in the hour its count
- * is of, which starts again at ?2 once it began at ?3 or before, and when that hour began.
+ * Counts a time the address ?2 was asked for under kind ?1, at ?3, answering how many it's had in the
+ * hour its count is of, which starts again at ?3 once it began at ?4 or before, and when that hour began.
  */
-const COUNT_EMAIL_LINK_REQUEST = `INSERT INTO email_link_requests (email_address, counted_since, count) VALUES (lower(?1), ?2, 1)
-  ON CONFLICT (email_address) DO UPDATE SET
-    counted_since = CASE WHEN email_link_requests.counted_since > ?3 THEN email_link_requests.counted_since ELSE excluded.counted_since END,
-    count = CASE WHEN email_link_requests.counted_since > ?3 THEN email_link_requests.count + 1 ELSE 1 END
+const COUNT_EMAIL_REQUEST = `INSERT INTO email_request_buckets (kind, email_address, counted_since, count) VALUES (?1, lower(?2), ?3, 1)
+  ON CONFLICT (kind, email_address) DO UPDATE SET
+    counted_since = CASE WHEN email_request_buckets.counted_since > ?4 THEN email_request_buckets.counted_since ELSE excluded.counted_since END,
+    count = CASE WHEN email_request_buckets.counted_since > ?4 THEN email_request_buckets.count + 1 ELSE 1 END
   RETURNING count, counted_since`;
 
-/** How many times the address ?1 has been counted in the hour its count is of, if that hour began after ?2. */
-const EMAIL_LINK_REQUESTS_OF = `SELECT count FROM email_link_requests WHERE email_address = lower(?1) AND counted_since > ?2`;
+/** How many times the address ?2 has been counted under kind ?1 in the hour its count is of, if that hour began after ?3. */
+const EMAIL_REQUESTS_OF = `SELECT count FROM email_request_buckets WHERE kind = ?1 AND email_address = lower(?2) AND counted_since > ?3`;
 
-/** Takes back a time the address ?1 was counted in the hour that began at ?2, while its count is of that hour still. */
-const UNCOUNT_EMAIL_LINK_REQUEST = `UPDATE email_link_requests SET count = count - 1 WHERE email_address = lower(?1) AND counted_since = ?2 AND count > 0`;
+/** Takes back a time the address ?2 was counted under kind ?1 in the hour that began at ?3, while its count is of that hour still. */
+const UNCOUNT_EMAIL_REQUEST = `UPDATE email_request_buckets SET count = count - 1 WHERE kind = ?1 AND email_address = lower(?2) AND counted_since = ?3 AND count > 0`;
+
+/**
+ * Run just before deleting the matching code in the same batch. A replaced or spent code matches
+ * nothing, and a code from an earlier hour (or with no recorded hour) can't free a place now.
+ */
+const refundCode = (kind: Exclude<EmailRequestKind, "join">, source: string) =>
+  `UPDATE email_request_buckets SET count = count - 1 WHERE kind = '${kind}' AND count > 0
+    AND (email_address, counted_since) = (SELECT lower(email_address), counted_since FROM ${source})`;
 
 /**
  * A change that leaves what's stored as it was, for the batch of a lookup whose answer mustn't say, by
  * how soon it comes, whether it found anything to change: a Durable Object keeps its answers back until
  * what it wrote is stored for good, and D1 takes longer over a batch that writes, so a lookup that wrote
- * only for some addresses would answer those later. It counts a time nobody was asked for, under a name
- * no address is counted under, since they're counted in lowercase, and forgets it.
+ * only for some addresses would answer those later. It counts a time nobody was asked for, under a kind
+ * and name no address is counted under, since they're counted in lowercase, and forgets it.
  */
 const passingChange = (): Statement[] => [
-  statement(`INSERT OR REPLACE INTO email_link_requests (email_address, counted_since, count) VALUES ('Nobody', '', 0)`),
-  statement(`DELETE FROM email_link_requests WHERE email_address = 'Nobody'`),
+  statement(`INSERT OR REPLACE INTO email_request_buckets (kind, email_address, counted_since, count) VALUES ('Nobody', 'Nobody', '', 0)`),
+  statement(`DELETE FROM email_request_buckets WHERE kind = 'Nobody' AND email_address = 'Nobody'`),
 ];
 
 /**
  * Keeps the code the person ?1 was emailed to reset their password, whose digest is ?2, in place of any
  * they had, for the address ?3 and the password whose digest is ?4, made at ?5 and working until ?6, and
- * not tried yet.
+ * not tried yet—only while they are still active with that address and password.
  */
-const SAVE_PASSWORD_RESET = `INSERT INTO password_resets (user_id, code_digest, email_address, password_digest, created_at, expires_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+const SAVE_PASSWORD_RESET = `INSERT INTO password_resets (user_id, code_digest, email_address, password_digest, created_at, expires_at, counted_since)
+  SELECT id, ?2, ?3, ?4, ?5, ?6, ?7 FROM users WHERE id = ?1 AND status = ${ACTIVE} AND email_address = ?3 AND password_digest = ?4
   ON CONFLICT (user_id) DO UPDATE SET code_digest = excluded.code_digest, email_address = excluded.email_address, password_digest = excluded.password_digest,
-    created_at = excluded.created_at, expires_at = excluded.expires_at, attempts = 0`;
+    created_at = excluded.created_at, expires_at = excluded.expires_at, counted_since = excluded.counted_since, attempts = 0`;
+
+const REFUND_PASSWORD_RESET = refundCode("password_reset", "password_resets WHERE user_id = ?1 AND code_digest = ?2");
 
 /** Deletes the codes to reset a password that stopped working at ?1 or before, which nobody used. */
 const FORGET_EXPIRED_PASSWORD_RESETS = `DELETE FROM password_resets WHERE expires_at <= ?1`;
 
 /**
  * The code to reset a password that works, at ?2, for the active person whose email address is exactly
- * ?1, as sign-in matches it: one emailed to that address, for the password they have now, which hasn't
- * expired.
+ * ?1: one emailed to that address, for the password they have now, which hasn't expired.
  */
-const WORKING_PASSWORD_RESET = `user_id = (SELECT id FROM users WHERE email_address = ?1 AND status = ${ACTIVE})
+const WORKING_PASSWORD_RESET_EXACT = `user_id = (SELECT id FROM users WHERE email_address = ?1 AND status = ${ACTIVE})
   AND password_digest = (SELECT password_digest FROM users WHERE email_address = ?1) AND email_address = ?1 AND expires_at > ?2`;
 
-/** Counts a try of that code, while it has been tried fewer than ?3 times, answering its digest. */
-const TRY_PASSWORD_RESET = `UPDATE password_resets SET attempts = attempts + 1 WHERE ${WORKING_PASSWORD_RESET} AND attempts < ?3 RETURNING code_digest`;
+/**
+ * The same when no user has ?1 in its exact case, and exactly one user has it in another case
+ * (`index_users_on_lower_email_address`): requires the stored address and password digest to still match.
+ */
+const WORKING_PASSWORD_RESET_LOWER = `NOT EXISTS (SELECT 1 FROM users WHERE email_address = ?1)
+  AND (SELECT count(*) FROM users WHERE lower(email_address) = lower(?1)) = 1
+  AND user_id = (SELECT id FROM users WHERE lower(email_address) = lower(?1) AND status = ${ACTIVE})
+  AND password_digest = (SELECT password_digest FROM users WHERE lower(email_address) = lower(?1))
+  AND email_address = (SELECT email_address FROM users WHERE lower(email_address) = lower(?1))
+  AND expires_at > ?2`;
 
-/** Whose that code is, if its digest is ?3. */
-const PASSWORD_RESET_HOLDER = `SELECT user_id FROM password_resets WHERE ${WORKING_PASSWORD_RESET} AND code_digest = ?3`;
+/** Counts a try of that code (exact address match), while it has been tried fewer than ?3 times, answering its digest. */
+const TRY_PASSWORD_RESET_EXACT = `UPDATE password_resets SET attempts = attempts + 1 WHERE ${WORKING_PASSWORD_RESET_EXACT} AND attempts < ?3 RETURNING code_digest`;
+
+/** Counts a try of that code (unambiguous case-insensitive match), while it has been tried fewer than ?3 times, answering its digest. */
+const TRY_PASSWORD_RESET_LOWER = `UPDATE password_resets SET attempts = attempts + 1 WHERE ${WORKING_PASSWORD_RESET_LOWER} AND attempts < ?3 RETURNING code_digest`;
+
+/** Whose that code is (exact address match), and their stored email address, if its digest is ?3. */
+const PASSWORD_RESET_HOLDER_EXACT = `SELECT user_id, email_address FROM password_resets WHERE ${WORKING_PASSWORD_RESET_EXACT} AND code_digest = ?3`;
+
+/** Whose that code is (unambiguous case-insensitive match), and their stored email address, if its digest is ?3. */
+const PASSWORD_RESET_HOLDER_LOWER = `SELECT user_id, email_address FROM password_resets WHERE ${WORKING_PASSWORD_RESET_LOWER} AND code_digest = ?3`;
 
 /**
  * Keeps the code Ember emailed the address ?1 to sign in with Memberful, whose digest is ?2, for the
  * member of the site ?3 who has it, made at ?4 and working until ?5, in place of any the address had, and
  * not tried yet. The address is kept in lowercase, so that its case keeps no code of its own.
  */
-const SAVE_MEMBERFUL_CODE = `INSERT INTO memberful_codes (email_address, code_digest, site, created_at, expires_at) VALUES (lower(?1), ?2, ?3, ?4, ?5)
-  ON CONFLICT (email_address) DO UPDATE SET code_digest = excluded.code_digest, site = excluded.site, created_at = excluded.created_at, expires_at = excluded.expires_at, attempts = 0`;
+const SAVE_MEMBERFUL_CODE = `INSERT INTO memberful_codes (email_address, code_digest, site, created_at, expires_at, counted_since) VALUES (lower(?1), ?2, ?3, ?4, ?5, ?6)
+  ON CONFLICT (email_address) DO UPDATE SET code_digest = excluded.code_digest, site = excluded.site,
+    created_at = excluded.created_at, expires_at = excluded.expires_at, counted_since = excluded.counted_since, attempts = 0`;
 
 /** Deletes the codes to sign in with Memberful that stopped working at ?1 or before, which nobody used. */
 const FORGET_EXPIRED_MEMBERFUL_CODES = `DELETE FROM memberful_codes WHERE expires_at <= ?1`;
@@ -1188,15 +1243,39 @@ const FORGET_EXPIRED_MEMBERFUL_CODES = `DELETE FROM memberful_codes WHERE expire
 const TRY_MEMBERFUL_CODE = `UPDATE memberful_codes SET attempts = attempts + 1 WHERE email_address = lower(?1) AND expires_at > ?2 AND attempts < ?3 RETURNING code_digest, site`;
 
 /** Spends that code, if its digest is ?3, answering it if it did. */
-const SPEND_MEMBERFUL_CODE = `DELETE FROM memberful_codes WHERE email_address = lower(?1) AND expires_at > ?2 AND code_digest = ?3 RETURNING code_digest`;
+const MEMBERFUL_CODE_TO_SPEND = "memberful_codes WHERE email_address = lower(?1) AND expires_at > ?2 AND code_digest = ?3";
+const REFUND_MEMBERFUL_CODE = refundCode("memberful_code", MEMBERFUL_CODE_TO_SPEND);
+const SPEND_MEMBERFUL_CODE = `DELETE FROM ${MEMBERFUL_CODE_TO_SPEND} RETURNING code_digest`;
 
 /** The active person whose email address is exactly ?, and their password's digest, unless they have no password. */
 const PASSWORD_FOR = `SELECT id, password_digest FROM users WHERE email_address = ? AND status = ${ACTIVE} AND password_digest <> ''`;
+
+/** Whoever has exactly the email address ?, whatever their status, for unambiguous password-reset resolution. */
+const RESET_TARGET_EXACT = `SELECT id, email_address, password_digest, status, role FROM users WHERE email_address = ?1`;
+
+/** Up to two rows matching ?1 in any case through `index_users_on_lower_email_address`, to confirm unambiguity. */
+const RESET_TARGET_LOWER = `SELECT id, email_address, password_digest, status, role FROM users WHERE lower(email_address) = lower(?1) LIMIT 2`;
+
+/** The issuers of external identities linked to a user, via `index_identities_on_user_id_and_issuer`. */
+const IDENTITY_ISSUERS = `SELECT issuer FROM identities WHERE user_id = ?`;
 
 interface PasswordRow {
   id: UserId;
   password_digest: string;
 }
+
+interface ResetTargetRow {
+  id: UserId;
+  email_address: string | null;
+  password_digest: string | null;
+  status: number;
+  role: number;
+}
+
+/** Who a password reset request resolved to unambiguously: an active human with a password, or one without. */
+export type PasswordResetTarget =
+  | { kind: "password"; userId: UserId; emailAddress: string; passwordDigest: string }
+  | { kind: "passwordless"; userId: UserId; emailAddress: string };
 
 /** The person `PASSWORD_FOR` found, if anyone. */
 const passwordIn = ([row]: PasswordRow[]) => (row ? { userId: row.id, passwordDigest: row.password_digest } : null);
@@ -1293,10 +1372,10 @@ const CONNECT_IDENTITY = `INSERT INTO identities (issuer, subject, user_id, chec
  * not tried yet, if they can connect one and their password's digest is still ?2, or "" without one, as it
  * was checked. The address is kept in lowercase, as a code to sign in with's is.
  */
-const SAVE_MEMBERFUL_CONNECTION_CODE = `INSERT INTO memberful_connection_codes (user_id, password_digest, email_address, code_digest, site, created_at, expires_at)
-  SELECT id, ?2, lower(?3), ?4, ?5, ?6, ?7 FROM users WHERE id = ?1 AND ${CONNECTABLE} AND coalesce(password_digest, '') = ?2
+const SAVE_MEMBERFUL_CONNECTION_CODE = `INSERT INTO memberful_connection_codes (user_id, password_digest, email_address, code_digest, site, created_at, expires_at, counted_since)
+  SELECT id, ?2, lower(?3), ?4, ?5, ?6, ?7, ?8 FROM users WHERE id = ?1 AND ${CONNECTABLE} AND coalesce(password_digest, '') = ?2
   ON CONFLICT (user_id) DO UPDATE SET password_digest = excluded.password_digest, email_address = excluded.email_address, code_digest = excluded.code_digest,
-    site = excluded.site, created_at = excluded.created_at, expires_at = excluded.expires_at, attempts = 0`;
+    site = excluded.site, created_at = excluded.created_at, expires_at = excluded.expires_at, counted_since = excluded.counted_since, attempts = 0`;
 
 /** Deletes the codes to connect a Memberful account that stopped working at ?1 or before, which nobody used. */
 const FORGET_EXPIRED_MEMBERFUL_CONNECTION_CODES = `DELETE FROM memberful_connection_codes WHERE expires_at <= ?1`;
@@ -1310,24 +1389,55 @@ const TRY_MEMBERFUL_CONNECTION_CODE = `UPDATE memberful_connection_codes SET att
   WHERE user_id = ?1 AND email_address = lower(?2) AND expires_at > ?3 AND attempts < ?4 RETURNING code_digest, site, password_digest`;
 
 /** Spends the person ?1's code to connect a Memberful account, while it works at ?2, if its digest is ?3, answering it if it did. */
-const SPEND_MEMBERFUL_CONNECTION_CODE = `DELETE FROM memberful_connection_codes WHERE user_id = ?1 AND expires_at > ?2 AND code_digest = ?3 RETURNING code_digest`;
+const CONNECTION_CODE_TO_SPEND = "memberful_connection_codes WHERE user_id = ?1 AND expires_at > ?2 AND code_digest = ?3";
+const REFUND_MEMBERFUL_CONNECTION_CODE = refundCode("memberful_connection_code", CONNECTION_CODE_TO_SPEND);
+const SPEND_MEMBERFUL_CONNECTION_CODE = `DELETE FROM ${CONNECTION_CODE_TO_SPEND} RETURNING code_digest`;
+
+/**
+ * Whether the address `address` is enough to say whose account one at `issuer` is: only one person has it,
+ * whatever its case, who can have one connected and isn't connected to another account there.
+ */
+const linkableByEmail = (address: string, issuer: string) => `lower(users.email_address) = lower(${address}) AND ${CONNECTABLE}
+    AND (SELECT count(*) FROM users AS same WHERE lower(same.email_address) = lower(${address})) = 1
+    AND NOT EXISTS (SELECT 1 FROM identities WHERE identities.user_id = users.id AND identities.issuer = ${issuer})`;
 
 /**
  * Links the account at issuer ?1 with subject ?2, signed in with by way of ?8, its membership read at ?3,
- * named ?5 with the email address ?6, at ?4, to whoever here has the address ?7, whatever its case, if
- * only one person does, and they can have one connected and aren't connected to another account there:
- * what signing in for the first time does with an address the single sign-on provider verified, while
+ * named ?5 with the email address ?6, at ?4, to whoever here has the address ?7, if it can be
+ * (`linkableByEmail`) and `whom` holds of them.
+ */
+const linkingByEmail = (whom: string) => `INSERT INTO identities (issuer, subject, user_id, checked_at, created_at, updated_at, name, email_address, via)
+  SELECT ?1, ?2, users.id, ?3, ?4, ?4, ?5, ?6, ?8 FROM users WHERE ${linkableByEmail("?7", "?1")} AND ${whom}
+  RETURNING user_id`;
+
+/**
+ * What signing in for the first time does with an address the single sign-on provider verified, while
  * it's set to, or one a code Ember emailed proved the Memberful member's. Only someone who proved the
  * address is theirs here too, by joining with a link emailed to it, and hasn't changed it since, is
  * linked by it, so that nobody can claim a colleague's address ahead of them, and never an
  * administrator, who connects one from their profile, with their password.
  */
-const LINK_VERIFIED_EMAIL = `INSERT INTO identities (issuer, subject, user_id, checked_at, created_at, updated_at, name, email_address, via)
-  SELECT ?1, ?2, users.id, ?3, ?4, ?4, ?5, ?6, ?8 FROM users WHERE lower(users.email_address) = lower(?7) AND ${CONNECTABLE}
-    AND users.email_verified_at IS NOT NULL AND users.role <> ${ADMINISTRATOR}
-    AND (SELECT count(*) FROM users AS same WHERE lower(same.email_address) = lower(?7)) = 1
-    AND NOT EXISTS (SELECT 1 FROM identities WHERE identities.user_id = users.id AND identities.issuer = ?1)
-  RETURNING user_id`;
+const LINK_VERIFIED_EMAIL = linkingByEmail(`users.email_verified_at IS NOT NULL AND users.role <> ${ADMINISTRATOR}`);
+
+/**
+ * The same for a code Ember emailed while Memberful is members only, when it's how everyone signs in:
+ * it links administrators too, whose password a code emailed to the same address resets anyway, and
+ * whoever `UNPROVEN_HOLDER` found, once their account is the address's owner's (`claimAccount`).
+ */
+const LINK_CODE_EMAIL = linkingByEmail(`(users.email_verified_at IS NOT NULL OR users.role = ${ADMINISTRATOR})`);
+
+/** Whoever has the address ?1, if an account at issuer ?2 can be linked by it (`linkableByEmail`), who never proved it theirs, unless they're an administrator. */
+const UNPROVEN_HOLDER = `SELECT users.id FROM users WHERE ${linkableByEmail("?1", "?2")} AND users.email_verified_at IS NULL AND users.role <> ${ADMINISTRATOR}`;
+
+/**
+ * What keeps `LINK_VERIFIED_EMAIL` from linking an account at issuer ?2 to whoever has the address ?1,
+ * whatever its case, for the log: how many people have it, and of the first, whether they're an
+ * administrator, proved the address theirs, can have an account connected, and have one there already.
+ */
+const UNLINKABLE_EMAIL = `SELECT count(*) AS people, max(users.role = ${ADMINISTRATOR}) AS administrator,
+    max(users.email_verified_at IS NOT NULL) AS verified, max(${CONNECTABLE}) AS connectable,
+    max(EXISTS (SELECT 1 FROM identities WHERE identities.user_id = users.id AND identities.issuer = ?2)) AS connected
+  FROM users WHERE lower(users.email_address) = lower(?1)`;
 
 /** Keeps what the account at issuer ?1 with subject ?2 says of itself now, its name ?3 and email address ?4, recording when, ?5, if either has changed. */
 const REFRESH_IDENTITY = `UPDATE identities SET name = ?3, email_address = ?4, updated_at = ?5
@@ -1431,6 +1541,7 @@ interface DirectoryRow {
   role: number;
   status: number;
   updated_at: string;
+  avatar_invert_dark: number;
   agent: number;
   agent_access: string | null;
   notifications_paused_until: string | null;
@@ -1449,10 +1560,15 @@ const keeping = (picture: StoredPicture | null): Statement[] => (picture ? [stat
 
 /**
  * What gives `userId` `avatar`, or none, recording when, and queues R2 deleting the one they had,
- * `previous`, at `dueAt`.
+ * `previous`, at `dueAt`. Removing an avatar always clears dark-mode inversion; replacing one sets it
+ * when `invertDark` is given.
  */
-const avatarChange = (userId: UserId, avatar: StoredPicture | null, previous: string | null, now: string, dueAt: number): Statement[] => [
-  statement(CHANGE_AVATAR, avatar?.key ?? null, avatar?.variant ?? null, now, userId),
+const avatarChange = (userId: UserId, avatar: StoredPicture | null, previous: string | null, now: string, dueAt: number, invertDark?: boolean): Statement[] => [
+  avatar === null
+    ? statement(REMOVE_AVATAR, now, userId)
+    : invertDark !== undefined
+      ? statement(CHANGE_AVATAR_WITH_INVERT, avatar.key, avatar.variant, invertDark ? 1 : 0, now, userId)
+      : statement(CHANGE_AVATAR, avatar.key, avatar.variant, now, userId),
   ...keeping(avatar),
   ...(previous ? [statement(QUEUE_PICTURE_DELETION, previous, dueAt)] : []),
 ];
@@ -1507,6 +1623,7 @@ const directoryEntry = (row: DirectoryRow): DirectoryEntry => ({
   role: ROLES[row.role] ?? "member",
   status: STATUSES[row.status] ?? "active",
   updatedAt: row.updated_at,
+  avatarInvertDark: row.avatar_invert_dark === 1,
   agent: row.agent === 1,
   keptFor: keptForIn(row.agent_access),
   pausedUntil: row.notifications_paused_until,
@@ -1935,6 +2052,16 @@ function emailDomainsIn(settings: Record<string, unknown> | null): string[] {
   const kept = settings?.email_domains;
   if (!Array.isArray(kept)) return [];
   return [...new Set(kept.map((domain: unknown) => (typeof domain === "string" ? emailDomainOf(domain) : null)).filter((domain) => domain !== null))];
+}
+
+/**
+ * The sites whose links Ember previews in what AI apps send, which the account's settings keep as
+ * `outside_ai_preview_sites`, leaving out anything else, or none while they keep none.
+ */
+function previewSitesIn(settings: Record<string, unknown> | null): string[] {
+  const kept = settings?.outside_ai_preview_sites;
+  if (!Array.isArray(kept)) return [];
+  return kept.filter((site: unknown): site is string => typeof site === "string" && previewSiteOf(site) === site);
 }
 
 /** The words and phrases Blocked words keeps out, which the account's settings keep as `blocked_words`, or none while they keep none. */
@@ -2585,6 +2712,30 @@ const QUEUE_PERSON_REVOCATIONS = `INSERT INTO pending_revocations (room_id, tag,
 const QUEUE_OTHER_SESSION_REVOCATIONS = `INSERT INTO pending_revocations (room_id, tag, code, due_at)
   SELECT memberships.room_id, ? || sessions.id, ?, ? FROM sessions JOIN memberships ON memberships.user_id = sessions.user_id
   WHERE sessions.user_id = ? AND sessions.id <> ? RETURNING id`;
+
+/**
+ * Queues turning away, in every room someone's in, what the Workspace let through as them before their
+ * account became its address's owner's (`claimTag`), answering a row for each room.
+ */
+const QUEUE_CLAIM_REVOCATIONS = `INSERT INTO pending_revocations (room_id, tag, code, due_at)
+  SELECT room_id, ? || user_id, ?, ? FROM memberships WHERE user_id = ? RETURNING id`;
+
+/**
+ * Queues turning away, in every room its person is in, what the AI app of a connection was let send
+ * there (`connectionTag`), answering a row for each room.
+ */
+export const QUEUE_CONNECTION_REVOCATIONS = `INSERT INTO pending_revocations (room_id, tag, code, due_at)
+  SELECT memberships.room_id, ? || outside_connections.id, ?, ? FROM outside_connections JOIN memberships ON memberships.user_id = outside_connections.user_id
+  WHERE outside_connections.id = ? RETURNING id`;
+
+/** The same for every AI app connected as someone, answering a row for each in each room. */
+export const QUEUE_PERSON_CONNECTION_REVOCATIONS = `INSERT INTO pending_revocations (room_id, tag, code, due_at)
+  SELECT memberships.room_id, ? || outside_connections.id, ?, ? FROM outside_connections JOIN memberships ON memberships.user_id = outside_connections.user_id
+  WHERE outside_connections.user_id = ? RETURNING id`;
+
+/** The same for every AI app connected as anyone, by the one tag they share (`EVERY_CONNECTION`), answering a row for each room. */
+export const QUEUE_EVERY_CONNECTION_REVOCATIONS = `INSERT INTO pending_revocations (room_id, tag, code, due_at)
+  SELECT DISTINCT room_id, ?, ?, ? FROM memberships WHERE user_id IN (SELECT user_id FROM outside_connections) RETURNING id`;
 
 /** Revocations due by a time, those due longest first, up to a number of them. */
 export const DUE_REVOCATIONS = `SELECT id, room_id AS roomId, tag, code FROM pending_revocations WHERE due_at <= ? ORDER BY due_at, id LIMIT ?`;
@@ -3820,6 +3971,7 @@ export const ACTIVE_PEOPLE = `SELECT id, name FROM users WHERE status = ${ACTIVE
  * (migrations/0063_agent_access.sql).
  */
 const DIRECTORY_COLUMNS = `users.id, users.name, users.username, users.bio, users.website, users.role, users.status, users.updated_at,
+  (users.avatar_variant IS NOT NULL AND users.avatar_invert_dark = 1) AS avatar_invert_dark,
   (users.role = ${BOT} AND users.bot_token IS NULL) AS agent, users.agent_access, users.notifications_paused_until`;
 
 /** Everyone ?1 is told of, for the people directory: removed and banned people too, whose messages stay (`listedTo`). */
@@ -3850,10 +4002,10 @@ const ACTIVE_BOTS_ROOMS = `SELECT memberships.user_id, rooms.id, rooms.name
   ORDER BY lower(rooms.name), rooms.id`;
 
 /**
- * An active bot, with its token, where its webhook delivers, and whether it's kept to the open rooms
- * picked. @ember and the agents aren't, as above.
+ * An active bot, with its token, its avatar, where its webhook delivers, and whether it's kept to the
+ * open rooms picked. @ember and the agents aren't, as above.
  */
-const ACTIVE_BOT = `SELECT ${DIRECTORY_COLUMNS}, users.bot_token, webhooks.url AS webhook_url, users.rooms_picked
+const ACTIVE_BOT = `SELECT ${DIRECTORY_COLUMNS}, users.bot_token, users.avatar_key, users.avatar_variant, webhooks.url AS webhook_url, users.rooms_picked
   FROM users LEFT JOIN webhooks ON webhooks.user_id = users.id
   WHERE users.id = ? AND users.status = ${ACTIVE} AND users.role = ${BOT} AND users.id <> '${ASSISTANT_ID}' AND ${NOT_AN_AGENT}`;
 
@@ -3994,7 +4146,7 @@ const ACTIVATE_ASSISTANT = `INSERT INTO users (id, name, role, created_at, updat
   ON CONFLICT (id) DO UPDATE SET status = ${ACTIVE}, updated_at = excluded.updated_at WHERE status <> ${ACTIVE}`;
 
 /** Adds a bot, with its avatar. */
-const INSERT_BOT = `INSERT INTO users (id, name, role, bot_token, avatar_key, avatar_variant, created_at, updated_at) VALUES (?, ?, ${BOT}, ?, ?, ?, ?, ?)`;
+const INSERT_BOT = `INSERT INTO users (id, name, role, bot_token, avatar_key, avatar_variant, avatar_invert_dark, created_at, updated_at) VALUES (?, ?, ${BOT}, ?, ?, ?, ?, ?, ?)`;
 
 /**
  * Has a bot's webhook deliver to ?2, adding one if it has none, and records when, unless it delivers
@@ -4103,7 +4255,7 @@ const DEACTIVATE = `UPDATE users SET status = ${DEACTIVATED}, email_address = re
  * username is free for anyone then, as their email address is.
  */
 const DELETE_ACCOUNT = `UPDATE users SET name = ?1, status = ${DEACTIVATED}, role = ${MEMBER}, email_address = NULL, email_verified_at = NULL, password_digest = NULL, username = NULL, bio = NULL, website = NULL,
-  avatar_key = NULL, avatar_variant = NULL, assistant_thinking = NULL, assistant_answer_length = NULL, assistant_model = NULL,
+  avatar_key = NULL, avatar_variant = NULL, avatar_invert_dark = 0, assistant_thinking = NULL, assistant_answer_length = NULL, assistant_model = NULL,
   huddle_music = 1, huddle_chimes = 1, huddle_ring = 1, notifications_paused_until = NULL, invitation_dismissed_at = NULL, theme = NULL, deleted_at = ?2, updated_at = ?2 WHERE id = ?3`;
 
 /**
@@ -4169,6 +4321,15 @@ interface PickColumns {
 
 /** Gives someone an avatar, or none, recording when, which changes its address. */
 const CHANGE_AVATAR = `UPDATE users SET avatar_key = ?, avatar_variant = ?, updated_at = ? WHERE id = ?`;
+
+/** Gives someone an avatar and sets whether it inverts in dark mode, recording when. */
+const CHANGE_AVATAR_WITH_INVERT = `UPDATE users SET avatar_key = ?, avatar_variant = ?, avatar_invert_dark = ?, updated_at = ? WHERE id = ?`;
+
+/** Takes away someone's avatar and clears its dark-mode inversion, recording when. */
+const REMOVE_AVATAR = `UPDATE users SET avatar_key = NULL, avatar_variant = NULL, avatar_invert_dark = 0, updated_at = ? WHERE id = ?`;
+
+/** Changes whether someone's uploaded avatar inverts its colors in dark mode, recording when, unless it already matches. */
+const CHANGE_AVATAR_INVERT_DARK = `UPDATE users SET avatar_invert_dark = ?1, updated_at = ?2 WHERE id = ?3 AND avatar_invert_dark <> ?1`;
 
 /** Gives the workspace a logo, or none, and records when. */
 const CHANGE_LOGO = `UPDATE accounts SET logo_key = ?, logo_variant = ?, updated_at = ?`;
@@ -4633,6 +4794,7 @@ export class WorkspaceStore {
       huddles: huddlesIn(settings),
       sso: ssoIn(settings),
       outsideAi: isPresent(settings?.outside_ai),
+      outsidePreviewSites: previewSitesIn(settings),
       deployedAddress: deployedAddressIn(settings),
       otherAddresses: otherAddressesIn(settings),
       blockedWords: blockedWordsIn(settings),
@@ -4851,11 +5013,12 @@ export class WorkspaceStore {
   ): Promise<DirectRoom[]> {
     const results = await this.db.batch([
       statement(
-        `INSERT INTO users (id, name, username, email_address, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?)`,
+        `INSERT INTO users (id, name, username, email_address, email_verified_at, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?)`,
         person.id,
         person.name,
         person.username,
         person.emailAddress,
+        person.emailVerified && person.emailAddress !== null ? now : null,
         now,
         now,
       ),
@@ -4964,12 +5127,61 @@ export class WorkspaceStore {
    * Links `account`, at the single sign-on provider or the Memberful site, as `via` says, to whoever here
    * has `emailAddress`, which the provider says it verified, or a code Ember emailed proved the member's,
    * whatever its case, its membership read at `checkedAt`: only if one person does, who can have an
-   * account connected and isn't connected to another there. Answers whom it linked it to.
+   * account connected and isn't connected to another there, and who proved the address theirs too, or,
+   * when it's `byCodeAlone`, is an administrator. Answers whom it linked it to.
    */
-  async linkVerifiedEmail(account: LinkedAccount, via: "memberful" | "sso", emailAddress: string, checkedAt: number, now: string): Promise<UserId | null> {
+  async linkVerifiedEmail(account: LinkedAccount, via: "memberful" | "sso", emailAddress: string, checkedAt: number, now: string, byCodeAlone: boolean): Promise<UserId | null> {
     const { issuer, subject, name, emailAddress: shown } = account;
-    const [row] = await this.db.all<{ user_id: UserId }>(LINK_VERIFIED_EMAIL, issuer, subject, checkedAt, now, name, shown, emailAddress, via);
+    const link = byCodeAlone ? LINK_CODE_EMAIL : LINK_VERIFIED_EMAIL;
+    const [row] = await this.db.all<{ user_id: UserId }>(link, issuer, subject, checkedAt, now, name, shown, emailAddress, via);
     return row?.user_id ?? null;
+  }
+
+  /** Whoever has `emailAddress` without having proved it theirs, whom an account at `issuer` could be linked to by it, or null for nobody, or an administrator. */
+  async unprovenHolder(emailAddress: string, issuer: string): Promise<UserId | null> {
+    const [row] = await this.db.all<{ id: UserId }>(UNPROVEN_HOLDER, emailAddress, issuer);
+    return row?.id ?? null;
+  }
+
+  /**
+   * Makes the account of `userId`, who never proved its email address theirs, the address's owner's, who
+   * just has: marks the address verified at `now` and ends every way in that whoever typed it had, as
+   * they may have been someone else. That's its password, its sessions, whose sockets it queues closing
+   * with `code` in every room they're in, due at `dueAt`, the accounts elsewhere it's connected to, the
+   * sign-ins they made, or were making, to apps, and the AI apps connected as them, with their push
+   * subscriptions. What they scheduled in rooms waits for the owner to send it (`claimedSince`), and it
+   * queues having each room turn away what was let through as them before (`claimTag`) too. Answers
+   * whether it queued any.
+   */
+  async claimAccount(userId: UserId, code: CloseCode, dueAt: number, now: string): Promise<boolean> {
+    const [queued] = await this.db.batch([
+      // In every room they're in, so there's one wherever there's a socket to close.
+      statement(QUEUE_CLAIM_REVOCATIONS, CLAIM_TAG_PREFIX, code, dueAt, userId),
+      // Before their sessions go, which it finds their sockets by.
+      statement(QUEUE_PERSON_SESSION_REVOCATIONS, SESSION_TAG_PREFIX, code, dueAt, userId),
+      statement(`UPDATE users SET password_digest = NULL, email_verified_at = ?1, claimed_at = ?1, updated_at = ?1 WHERE id = ?2`, now, userId),
+      statement(`DELETE FROM sessions WHERE user_id = ?`, userId),
+      statement(`DELETE FROM push_subscriptions WHERE user_id = ?`, userId),
+      statement(`DELETE FROM identities WHERE user_id = ?`, userId),
+      statement(`DELETE FROM pending_identities WHERE user_id = ?`, userId),
+      statement(`DELETE FROM memberful_connection_codes WHERE user_id = ?`, userId),
+      statement(`DELETE FROM password_resets WHERE user_id = ?`, userId),
+      statement(`DELETE FROM app_sign_ins WHERE user_id = ?`, userId),
+      statement(`DELETE FROM own_app_sign_ins WHERE user_id = ?`, userId),
+      statement(`DELETE FROM outside_spent_tokens WHERE connection_id IN (SELECT id FROM outside_connections WHERE user_id = ?)`, userId),
+      statement(`DELETE FROM outside_connections WHERE user_id = ?`, userId),
+    ]);
+    return queued!.length > 0;
+  }
+
+  /** Keeps that the account of `userId` became its address's owner's at `time` (`claimAccount`). */
+  async keepClaimedAt(userId: UserId, time: string): Promise<void> {
+    await this.db.run(`UPDATE users SET claimed_at = ? WHERE id = ?`, time, userId);
+  }
+
+  /** Whether the account of `userId` became its address's owner's at `time` or after it (`claimAccount`). */
+  async claimedSince(userId: UserId, time: string): Promise<boolean> {
+    return (await this.db.all(`SELECT 1 FROM users WHERE id = ? AND claimed_at >= ?`, userId, time)).length > 0;
   }
 
   /** The people with sessions a back-channel logout from `issuer` ends (`endLoggedOutSessions`), as it names them. */
@@ -5162,6 +5374,21 @@ export class WorkspaceStore {
     return linked?.issuer ?? null;
   }
 
+  /**
+   * Why an account at `issuer` wasn't linked by `emailAddress` to whoever here has it (`linkVerifiedEmail`),
+   * for the log, or null if nobody has it.
+   */
+  async whyEmailUnlinked(emailAddress: string, issuer: string): Promise<EmailUnlinked | null> {
+    const [row] = await this.db.all<{ people: number; administrator: number; verified: number; connectable: number; connected: number }>(UNLINKABLE_EMAIL, emailAddress, issuer);
+    if (!row || row.people === 0) return null;
+    if (row.people > 1) return "several people have it";
+    if (!row.connectable) return "its account can't have one connected";
+    if (row.connected) return "its account is connected to another there";
+    if (row.administrator) return "an administrator has it";
+    if (!row.verified) return "its account never proved it theirs";
+    return "nothing kept it from linking";
+  }
+
   /** Whether anyone has exactly this email address, whatever their status. */
   async hasEmailAddress(emailAddress: string): Promise<boolean> {
     return (await this.db.all(`SELECT 1 FROM users WHERE email_address = ?`, emailAddress)).length > 0;
@@ -5224,26 +5451,25 @@ export class WorkspaceStore {
   }
 
   /**
-   * Counts a time someone asked Ember to email `emailAddress`, whatever its case, at `now`: a link to join
-   * with it at the email domains, or a code to reset its password or sign in with Memberful. Answers how
-   * many times it's been asked for in the hour its count is of, and when that hour began, which starts
-   * again once `since` is past, when the counts whose hour is over are forgotten.
+   * Counts a time someone asked Ember to email `emailAddress`, whatever its case, for `kind`, at `now`.
+   * Answers how many times it's been asked for that kind in the hour its count is of, and when that hour
+   * began, which starts again once `since` is past, when the counts whose hour is over are forgotten.
    */
-  async countEmailRequest(emailAddress: string, now: string, since: string): Promise<{ count: number; countedSince: string }> {
-    const [, counted] = await this.db.batch([statement(FORGET_EMAIL_LINK_REQUESTS, since), statement(COUNT_EMAIL_LINK_REQUEST, emailAddress, now, since)]);
+  async countEmailRequest(kind: EmailRequestKind, emailAddress: string, now: string, since: string): Promise<{ count: number; countedSince: string }> {
+    const [, counted] = await this.db.batch([statement(FORGET_EMAIL_REQUEST_BUCKETS, since), statement(COUNT_EMAIL_REQUEST, kind, emailAddress, now, since)]);
     const [row] = counted as Array<{ count: number; counted_since: string }>;
     return { count: row!.count, countedSince: row!.counted_since };
   }
 
-  /** How many times `countEmailRequest` has counted `emailAddress` in the hour its count is of, if that hour began after `since`, and else 0. */
-  async emailRequestsOf(emailAddress: string, since: string): Promise<number> {
-    const [row] = await this.db.all<{ count: number }>(EMAIL_LINK_REQUESTS_OF, emailAddress, since);
+  /** How many times `countEmailRequest` has counted `emailAddress` for `kind` in the hour its count is of, if that hour began after `since`, and else 0. */
+  async emailRequestsOf(kind: EmailRequestKind, emailAddress: string, since: string): Promise<number> {
+    const [row] = await this.db.all<{ count: number }>(EMAIL_REQUESTS_OF, kind, emailAddress, since);
     return row?.count ?? 0;
   }
 
-  /** Takes back a time `countEmailRequest` counted `emailAddress` in the hour that began at `countedSince`, unless its count has started again since. */
-  async uncountEmailRequest(emailAddress: string, countedSince: string): Promise<void> {
-    await this.db.run(UNCOUNT_EMAIL_LINK_REQUEST, emailAddress, countedSince);
+  /** Takes back a time `countEmailRequest` counted `emailAddress` for `kind` in the hour that began at `countedSince`, unless its count has started again since. */
+  async uncountEmailRequest(kind: EmailRequestKind, emailAddress: string, countedSince: string): Promise<void> {
+    await this.db.run(UNCOUNT_EMAIL_REQUEST, kind, emailAddress, countedSince);
   }
 
   /**
@@ -5261,33 +5487,43 @@ export class WorkspaceStore {
    * deleting in the same batch the codes that stopped working by the time it was made, which nobody
    * used, so that those don't pile up.
    */
-  async savePasswordReset({ userId, codeDigest, emailAddress, passwordDigest, createdAt, expiresAt }: SavedPasswordReset): Promise<void> {
+  async savePasswordReset({ userId, codeDigest, emailAddress, passwordDigest, createdAt, expiresAt, countedSince }: SavedPasswordReset): Promise<void> {
     await this.db.batch([
       statement(FORGET_EXPIRED_PASSWORD_RESETS, createdAt),
-      statement(SAVE_PASSWORD_RESET, userId, codeDigest, emailAddress, passwordDigest, createdAt, expiresAt),
+      statement(SAVE_PASSWORD_RESET, userId, codeDigest, emailAddress, passwordDigest, createdAt, expiresAt, countedSince),
     ]);
   }
 
   /**
    * Counts a try of the code to reset a password that works, at `now`, for the active person whose email
-   * address is exactly `emailAddress`, while it has tries left, answering its digest to check the code
-   * tried against, or null while no code works for them, whoever they are. Either way it changes what's
-   * stored (`passingChange`), so that how soon it answers doesn't say which.
+   * address is `emailAddress` (exact match, or unambiguous case-insensitive match), while it has tries
+   * left, answering its digest to check the code tried against, or null while no code works for them,
+   * whoever they are. Either way it changes what's stored (`passingChange`), so that how soon it answers
+   * doesn't say which.
    */
   async tryPasswordReset(emailAddress: string, now: string): Promise<string | null> {
-    const results = await this.db.batch([...passingChange(), statement(TRY_PASSWORD_RESET, emailAddress, now, PASSWORD_RESET_CODE_TRIES)]);
-    const [row] = results.at(-1) as Array<{ code_digest: string }>;
-    return row?.code_digest ?? null;
+    const results = await this.db.batch([
+      ...passingChange(),
+      statement(TRY_PASSWORD_RESET_EXACT, emailAddress, now, PASSWORD_RESET_CODE_TRIES),
+      statement(TRY_PASSWORD_RESET_LOWER, emailAddress, now, PASSWORD_RESET_CODE_TRIES),
+    ]);
+    const exact = results.at(-2) as Array<{ code_digest: string }>;
+    const lower = results.at(-1) as Array<{ code_digest: string }>;
+    return (exact[0] ?? lower[0])?.code_digest ?? null;
   }
 
   /**
-   * Whose the code to reset a password whose digest is `codeDigest` is, while it works for the person
-   * whose email address is exactly `emailAddress` at `now`, or null. Resetting their password spends it
-   * (`resetPassword`).
+   * Whose the code to reset a password whose digest is `codeDigest` is, and their stored email address,
+   * while it works for `emailAddress` (exact or unambiguous case-insensitive match) at `now`, or null.
+   * Resetting their password spends it (`resetPassword`).
    */
-  async passwordResetHolder(emailAddress: string, codeDigest: string, now: string): Promise<UserId | null> {
-    const [row] = await this.db.all<{ user_id: UserId }>(PASSWORD_RESET_HOLDER, emailAddress, now, codeDigest);
-    return row?.user_id ?? null;
+  async passwordResetHolder(emailAddress: string, codeDigest: string, now: string): Promise<{ userId: UserId; emailAddress: string } | null> {
+    const [exact, lower] = (await this.db.batch([
+      statement(PASSWORD_RESET_HOLDER_EXACT, emailAddress, now, codeDigest),
+      statement(PASSWORD_RESET_HOLDER_LOWER, emailAddress, now, codeDigest),
+    ])) as [Array<{ user_id: UserId; email_address: string }>, Array<{ user_id: UserId; email_address: string }>];
+    const row = exact[0] ?? lower[0];
+    return row ? { userId: row.user_id, emailAddress: row.email_address } : null;
   }
 
   /**
@@ -5295,8 +5531,8 @@ export class WorkspaceStore {
    * deleting in the same batch the codes that stopped working by the time it was made, which nobody used,
    * so that those don't pile up.
    */
-  async saveMemberfulCode({ emailAddress, codeDigest, site, createdAt, expiresAt }: SavedMemberfulCode): Promise<void> {
-    await this.db.batch([statement(FORGET_EXPIRED_MEMBERFUL_CODES, createdAt), statement(SAVE_MEMBERFUL_CODE, emailAddress, codeDigest, site, createdAt, expiresAt)]);
+  async saveMemberfulCode({ emailAddress, codeDigest, site, createdAt, expiresAt, countedSince }: SavedMemberfulCode): Promise<void> {
+    await this.db.batch([statement(FORGET_EXPIRED_MEMBERFUL_CODES, createdAt), statement(SAVE_MEMBERFUL_CODE, emailAddress, codeDigest, site, createdAt, expiresAt, countedSince)]);
   }
 
   /**
@@ -5313,7 +5549,11 @@ export class WorkspaceStore {
 
   /** Spends the code to sign in with Memberful whose digest is `codeDigest`, while it works for `emailAddress` at `now`, answering whether it did. */
   async spendMemberfulCode(emailAddress: string, codeDigest: string, now: string): Promise<boolean> {
-    return (await this.db.all(SPEND_MEMBERFUL_CODE, emailAddress, now, codeDigest)).length > 0;
+    const [, spent] = await this.db.batch([
+      statement(REFUND_MEMBERFUL_CODE, emailAddress, now, codeDigest),
+      statement(SPEND_MEMBERFUL_CODE, emailAddress, now, codeDigest),
+    ]);
+    return spent!.length > 0;
   }
 
   /**
@@ -5322,10 +5562,10 @@ export class WorkspaceStore {
    * password has changed since it checked out, deleting in the same batch the codes that stopped working
    * by the time it was made, which nobody used.
    */
-  async saveMemberfulConnectionCode({ userId, passwordDigest, emailAddress, codeDigest, site, createdAt, expiresAt }: SavedMemberfulConnectionCode): Promise<void> {
+  async saveMemberfulConnectionCode({ userId, passwordDigest, emailAddress, codeDigest, site, createdAt, expiresAt, countedSince }: SavedMemberfulConnectionCode): Promise<void> {
     await this.db.batch([
       statement(FORGET_EXPIRED_MEMBERFUL_CONNECTION_CODES, createdAt),
-      statement(SAVE_MEMBERFUL_CONNECTION_CODE, userId, passwordDigest, emailAddress, codeDigest, site, createdAt, expiresAt),
+      statement(SAVE_MEMBERFUL_CONNECTION_CODE, userId, passwordDigest, emailAddress, codeDigest, site, createdAt, expiresAt, countedSince),
     ]);
   }
 
@@ -5344,7 +5584,11 @@ export class WorkspaceStore {
 
   /** Spends `userId`'s code to connect a Memberful account whose digest is `codeDigest`, while it works at `now`, answering whether it did. */
   async spendMemberfulConnectionCode(userId: UserId, codeDigest: string, now: string): Promise<boolean> {
-    return (await this.db.all(SPEND_MEMBERFUL_CONNECTION_CODE, userId, now, codeDigest)).length > 0;
+    const [, spent] = await this.db.batch([
+      statement(REFUND_MEMBERFUL_CONNECTION_CODE, userId, now, codeDigest),
+      statement(SPEND_MEMBERFUL_CONNECTION_CODE, userId, now, codeDigest),
+    ]);
+    return spent!.length > 0;
   }
 
   /** Whether `userId` may sign in with a password while Memberful is members only, as an active administrator, or someone who joined with an invitation, may. */
@@ -5382,12 +5626,29 @@ export class WorkspaceStore {
   }
 
   /**
-   * The person `passwordFor` finds, for someone asking to reset their password, which changes what's
-   * stored whether or not there is one (`passingChange`), so that how soon it answers doesn't say which.
+   * Resolves `emailAddress` unambiguously for a password reset request (exact match first, or
+   * case-insensitive when only one user has it in any case), returning an active non-bot user with or
+   * without a password, or null. Always writes via `passingChange` so response timing says nothing of
+   * who has an account.
    */
-  async passwordToReset(emailAddress: string): Promise<{ userId: UserId; passwordDigest: string } | null> {
-    const results = await this.db.batch([...passingChange(), statement(PASSWORD_FOR, emailAddress)]);
-    return passwordIn(results.at(-1) as PasswordRow[]);
+  async passwordResetTarget(emailAddress: string): Promise<PasswordResetTarget | null> {
+    const results = await this.db.batch([
+      ...passingChange(),
+      statement(RESET_TARGET_EXACT, emailAddress),
+      statement(RESET_TARGET_LOWER, emailAddress),
+    ]);
+    const exact = results.at(-2) as ResetTargetRow[];
+    const lower = results.at(-1) as ResetTargetRow[];
+    const row = exact[0] ?? (lower.length === 1 ? lower[0] : undefined);
+    if (!row || row.status !== ACTIVE || ROLES[row.role] === "bot" || !row.email_address) return null;
+    if (row.password_digest) return { kind: "password", userId: row.id, emailAddress: row.email_address, passwordDigest: row.password_digest };
+    return { kind: "passwordless", userId: row.id, emailAddress: row.email_address };
+  }
+
+  /** The external identity issuers linked to `userId`. */
+  async identityIssuersOf(userId: UserId): Promise<string[]> {
+    const rows = await this.db.all<{ issuer: string }>(IDENTITY_ISSUERS, userId);
+    return rows.map((row) => row.issuer);
   }
 
   /**
@@ -5413,6 +5674,11 @@ export class WorkspaceStore {
     ]);
     const [row] = results[results.length - 1] as SessionRow[];
     return row ? storedSession(row) : null;
+  }
+
+  /** Keeps `rehash`, a digest made now of the password `passwordDigest` is the digest of, in its place, unless it has changed since. */
+  async rehashPassword(userId: UserId, passwordDigest: string, rehash: string): Promise<void> {
+    await this.db.run(REHASH_PASSWORD, rehash, userId, passwordDigest);
   }
 
   /**
@@ -5467,30 +5733,41 @@ export class WorkspaceStore {
 
   /**
    * Whoever has exactly the email address `emailAddress`, whatever their status, and whether they're a
-   * bot.
+   * bot or active.
    */
-  async personWithEmailAddress(emailAddress: string): Promise<{ id: UserId; bot: boolean } | null> {
-    const [row] = await this.db.all<{ id: UserId; role: number }>(`SELECT id, role FROM users WHERE email_address = ?`, emailAddress);
-    return row ? { id: row.id, bot: ROLES[row.role] === "bot" } : null;
+  async personWithEmailAddress(emailAddress: string): Promise<{ id: UserId; bot: boolean; active: boolean } | null> {
+    const [row] = await this.db.all<{ id: UserId; role: number; status: number }>(`SELECT id, role, status FROM users WHERE email_address = ?`, emailAddress);
+    return row ? { id: row.id, bot: ROLES[row.role] === "bot", active: row.status === ACTIVE } : null;
   }
 
   /**
    * Gives someone the password `passwordDigest` is the digest of, recording when, and ends all their
    * sessions, keeping their role and status, and forgets their push subscriptions, the accounts
    * elsewhere their old password started connecting, or connected (`UNLINK_ON_RESET`), and any
-   * code they were emailed to reset it. In the same transaction it queues closing each session's
-   * sockets with `code` in every room they're in, due at `dueAt`, as signing out does. Answers whether
-   * it queued any.
+   * code they were emailed to reset it. When `resetCodeDigest` is given (a reset with an emailed
+   * code), marks their email address verified at `now` and forgives a slot in its password-reset bucket
+   * in the same batch. In the same transaction it queues closing each session's sockets with `code` in
+   * every room they're in, due at `dueAt`, as signing out does. Answers whether it queued any.
    */
-  async resetPassword(userId: UserId, passwordDigest: string, code: CloseCode, dueAt: number, now: string): Promise<boolean> {
+  async resetPassword(
+    userId: UserId,
+    passwordDigest: string,
+    code: CloseCode,
+    dueAt: number,
+    now: string,
+    resetCodeDigest: string | null = null,
+  ): Promise<boolean> {
     const [queued] = await this.db.batch([
       statement(QUEUE_PERSON_SESSION_REVOCATIONS, SESSION_TAG_PREFIX, code, dueAt, userId),
       statement(UNLINK_ON_RESET, userId),
-      statement(`UPDATE users SET password_digest = ?, updated_at = ? WHERE id = ?`, passwordDigest, now, userId),
+      resetCodeDigest !== null
+        ? statement(`UPDATE users SET password_digest = ?, email_verified_at = ?, updated_at = ? WHERE id = ?`, passwordDigest, now, now, userId)
+        : statement(`UPDATE users SET password_digest = ?, updated_at = ? WHERE id = ?`, passwordDigest, now, userId),
       statement(`DELETE FROM sessions WHERE user_id = ?`, userId),
       statement(`DELETE FROM push_subscriptions WHERE user_id = ?`, userId),
       statement(`DELETE FROM pending_identities WHERE user_id = ?`, userId),
       statement(`DELETE FROM memberful_connection_codes WHERE user_id = ?`, userId),
+      ...(resetCodeDigest !== null ? [statement(REFUND_PASSWORD_RESET, userId, resetCodeDigest)] : []),
       statement(`DELETE FROM password_resets WHERE user_id = ?`, userId),
     ]);
     return queued!.length > 0;
@@ -5498,26 +5775,29 @@ export class WorkspaceStore {
 
   /**
    * Removes someone from the workspace, in one transaction: queues closing each of their sessions'
-   * sockets with `code` in every room they're in, DMs included, due at `dueAt`, takes them out of every
-   * room but their DMs, ends their sessions, forgets their recent searches, their push subscriptions
-   * the sign-ins they made to apps and the AI apps connected as them, and marks them removed, recording when, with
-   * `-deactivated-<uuid>` before each "@" of their email address. Their messages, boosts, DMs, role and
-   * avatar stay. Answers whether it queued any.
+   * sockets with `code` in every room they're in, DMs included, and turning away there what the AI apps
+   * connected as them were let send, due at `dueAt`, takes them out of every room but their DMs, ends
+   * their sessions, forgets their recent searches, their push subscriptions, any pending password reset
+   * code, the sign-ins they made to apps and the AI apps connected as them, and marks them removed,
+   * recording when, with `-deactivated-<uuid>` before each "@" of their email address. Their messages,
+   * boosts, DMs, role and avatar stay. Answers whether it queued any.
    */
   async removePerson(userId: UserId, uuid: string, code: CloseCode, dueAt: number, now: string): Promise<boolean> {
-    const [queued] = await this.db.batch([
-      // Before they leave the rooms it finds their sockets in.
+    const [sockets, sends] = await this.db.batch([
+      // Before they leave the rooms, and their sessions and AI apps go, which it finds them by.
       statement(QUEUE_PERSON_SESSION_REVOCATIONS, SESSION_TAG_PREFIX, code, dueAt, userId),
+      statement(QUEUE_PERSON_CONNECTION_REVOCATIONS, CONNECTION_TAG_PREFIX, code, dueAt, userId),
       statement(LEAVE_SHARED_ROOMS, userId),
       statement(`DELETE FROM sessions WHERE user_id = ?`, userId),
       ...forgettingSearches(userId),
       statement(`DELETE FROM push_subscriptions WHERE user_id = ?`, userId),
+      statement(`DELETE FROM password_resets WHERE user_id = ?`, userId),
       statement(`DELETE FROM own_app_sign_ins WHERE user_id = ?`, userId),
       statement(`DELETE FROM outside_spent_tokens WHERE connection_id IN (SELECT id FROM outside_connections WHERE user_id = ?)`, userId),
       statement(`DELETE FROM outside_connections WHERE user_id = ?`, userId),
       statement(DEACTIVATE, `-deactivated-${uuid}@`, now, userId),
     ]);
-    return queued!.length > 0;
+    return sockets!.length > 0 || sends!.length > 0;
   }
 
   /**
@@ -5569,27 +5849,30 @@ export class WorkspaceStore {
 
   /**
    * Bans someone, in one transaction: queues closing each of their sessions' sockets with `code` in
-   * every room they're in, due at `dueAt`, blocks each of `ipAddresses`, ends their sessions, marks them
-   * banned, recording when, unless they were already, and queues deleting their messages in every room
-   * they can have written in, due then too. It queues having the rooms that can hold anyone else's
-   * sockets from those addresses tell them to reconnect, due then as well, so they come back able only
-   * to read, and forgets the sign-ins they made to apps and the AI apps connected as them. Their
-   * memberships, role and avatar stay. Answers whether it queued anything.
+   * every room they're in, and turning away there what the AI apps connected as them were let send, due
+   * at `dueAt`, blocks each of `ipAddresses`, ends their sessions, marks them banned, recording when,
+   * unless they were already, and queues deleting their messages in every room they can have written in,
+   * due then too. It queues having the rooms that can hold anyone else's sockets from those addresses
+   * tell them to reconnect, due then as well, so they come back able only to read, and forgets the
+   * sign-ins they made to apps and the AI apps connected as them. Their memberships, role and avatar
+   * stay. Answers whether it queued anything.
    */
   async banPerson(userId: UserId, ipAddresses: string[], code: CloseCode, reconnect: CloseCode, dueAt: number, now: string): Promise<boolean> {
-    const [revocations, , reconnections, , , purges] = (await this.db.batch([
-      // Before their sessions go, which it finds their sockets by.
+    const [sockets, sends, , reconnections, , , purges] = (await this.db.batch([
+      // Before their sessions and AI apps go, which it finds them by.
       statement(QUEUE_PERSON_SESSION_REVOCATIONS, SESSION_TAG_PREFIX, code, dueAt, userId),
+      statement(QUEUE_PERSON_CONNECTION_REVOCATIONS, CONNECTION_TAG_PREFIX, code, dueAt, userId),
       statement(`INSERT INTO bans (user_id, ip_address, created_at, updated_at) SELECT ?, value, ?, ? FROM json_each(?)`, userId, now, now, JSON.stringify(ipAddresses)),
       statement(QUEUE_ADDRESS_REVOCATIONS, ADDRESS_TAG_PREFIX, reconnect, dueAt, JSON.stringify(ipAddresses), userId),
       statement(`DELETE FROM sessions WHERE user_id = ?`, userId),
       statement(`UPDATE users SET status = ${BANNED}, updated_at = ? WHERE id = ? AND status <> ${BANNED}`, now, userId),
       statement(QUEUE_PURGES, userId, dueAt),
+      statement(`DELETE FROM password_resets WHERE user_id = ?`, userId),
       statement(`DELETE FROM own_app_sign_ins WHERE user_id = ?`, userId),
       statement(`DELETE FROM outside_spent_tokens WHERE connection_id IN (SELECT id FROM outside_connections WHERE user_id = ?)`, userId),
       statement(`DELETE FROM outside_connections WHERE user_id = ?`, userId),
     ])) as unknown[][];
-    return revocations!.length > 0 || reconnections!.length > 0 || purges!.length > 0;
+    return [sockets, sends, reconnections, purges].some((queued) => queued!.length > 0);
   }
 
   /**
@@ -5617,21 +5900,24 @@ export class WorkspaceStore {
   /**
    * Suspends the active member `userId`, whose membership of the Memberful site `issuer` has lapsed, as
    * their account there with `subject` was read at `readAt`, in one transaction: queues closing each of
-   * their sessions' sockets with `code` in every room they're in, due at `dueAt`, as removing them does,
-   * ends their sessions, forgets their push subscriptions, marks them suspended, recording when, and
-   * records the read. Their rooms, messages, role and avatar stay, for when it's renewed. Answers whether
-   * it queued any.
+   * their sessions' sockets with `code` in every room they're in, and turning away there what the AI apps
+   * connected as them were let send, due at `dueAt`, as removing them does, ends their sessions, forgets
+   * their push subscriptions, marks them suspended, recording when, and records the read. Their rooms,
+   * messages, role and avatar stay, for when it's renewed, and so do their AI apps, which are no good
+   * until then. Answers whether it queued any.
    */
   async suspendPerson(userId: UserId, issuer: string, subject: string, readAt: number, code: CloseCode, dueAt: number, now: string): Promise<boolean> {
-    const [queued] = await this.db.batch([
+    const [sockets, sends] = await this.db.batch([
       // Before their sessions go, which it finds their sockets by.
       statement(QUEUE_PERSON_SESSION_REVOCATIONS, SESSION_TAG_PREFIX, code, dueAt, userId),
+      statement(QUEUE_PERSON_CONNECTION_REVOCATIONS, CONNECTION_TAG_PREFIX, code, dueAt, userId),
       statement(`DELETE FROM sessions WHERE user_id = ?`, userId),
       statement(`DELETE FROM push_subscriptions WHERE user_id = ?`, userId),
+      statement(`DELETE FROM password_resets WHERE user_id = ?`, userId),
       statement(`UPDATE users SET status = ${SUSPENDED}, updated_at = ? WHERE id = ? AND status = ${ACTIVE}`, now, userId),
       statement(STAMP_MEMBERSHIPS, issuer, JSON.stringify([subject]), readAt, 1),
     ]);
-    return queued!.length > 0;
+    return sockets!.length > 0 || sends!.length > 0;
   }
 
   /**
@@ -6700,21 +6986,21 @@ export class WorkspaceStore {
    */
   async activeBot(botId: UserId): Promise<StoredBotSettings | null> {
     const [[row], rooms] = (await this.db.batch([statement(ACTIVE_BOT, botId), statement(BOT_ROOMS, botId)])) as [
-      Array<BotRow & { webhook_url: string | null; rooms_picked: number | null }>,
+      Array<BotRow & AvatarColumns & { webhook_url: string | null; rooms_picked: number | null }>,
       Array<BotRoom & { kind: string }>,
     ];
     if (!row) return null;
     const open = rooms.flatMap(({ id, name, kind }) => (kind === "open" ? [{ id, name }] : []));
-    return { ...storedBot(row, rooms.map(({ id, name }) => ({ id, name }))), webhookUrl: row.webhook_url, pickedRooms: row.rooms_picked === 1 ? open : null };
+    return { ...storedBot(row, rooms.map(({ id, name }) => ({ id, name }))), avatar: avatarOf(row), webhookUrl: row.webhook_url, pickedRooms: row.rooms_picked === 1 ? open : null };
   }
 
   /**
    * Adds a bot, with its webhook if it has somewhere to deliver and its avatar if it has one, in every
    * open room or the ones it's kept to, in one batch.
    */
-  async createBot({ id, name, token, webhookUrl, avatar, rooms }: NewStoredBot, now: string): Promise<void> {
+  async createBot({ id, name, token, webhookUrl, avatar, avatarInvertDark, rooms }: NewStoredBot, now: string): Promise<void> {
     await this.db.batch([
-      statement(INSERT_BOT, id, name, token, avatar?.key ?? null, avatar?.variant ?? null, now, now),
+      statement(INSERT_BOT, id, name, token, avatar?.key ?? null, avatar?.variant ?? null, avatarInvertDark ? 1 : 0, now, now),
       ...keeping(avatar),
       ...(webhookUrl === null ? [] : [statement(SAVE_WEBHOOK, id, webhookUrl, now)]),
       ...botRoomsChange(id, rooms, now),
@@ -6723,19 +7009,27 @@ export class WorkspaceStore {
 
   /**
    * Changes a bot, in one batch: its webhook first, which delivers to `webhookUrl`, or goes when that's
-   * "", then its name, then its avatar, as `changeAvatar` gives someone theirs, then the open rooms it's
-   * in (`botRoomsChange`), queuing turning away what it was let send to those it leaves, with `code`, due
-   * at `dueAt`, as taking someone out of a private room does. What's left out stays as it is. Answers
-   * whether it queued any revocations.
+   * "", then its name, then its avatar, as `changeAvatar` gives someone theirs, then whether its avatar
+   * inverts in dark mode, then the open rooms it's in (`botRoomsChange`), queuing turning away what it
+   * was let send to those it leaves, with `code`, due at `dueAt`, as taking someone out of a private room
+   * does. What's left out stays as it is. Answers whether it queued any revocations.
    */
-  async changeBot(botId: UserId, { name, webhookUrl, rooms }: BotChanges, code: CloseCode, dueAt: number, now: string, avatar: AvatarChange | null): Promise<boolean> {
+  async changeBot(
+    botId: UserId,
+    { name, webhookUrl, rooms, avatarInvertDark }: BotChanges,
+    code: CloseCode,
+    dueAt: number,
+    now: string,
+    avatar: AvatarChange | null,
+  ): Promise<boolean> {
     // First, while the rooms it leaves still have it.
     const revocations = rooms ? [statement(QUEUE_UNPICKED_ROOM_REVOCATIONS, botId, JSON.stringify(rooms), code, dueAt)] : [];
     const [revoked] = (await this.db.batch([
       ...revocations,
       ...(webhookUrl === undefined ? [] : [webhookUrl ? statement(SAVE_WEBHOOK, botId, webhookUrl, now) : statement(`DELETE FROM webhooks WHERE user_id = ?`, botId)]),
       ...(name === undefined ? [] : [statement(RENAME_BOT, name, now, botId)]),
-      ...(avatar ? avatarChange(botId, avatar.avatar, avatar.previous, now, avatar.dueAt) : []),
+      ...(avatar ? avatarChange(botId, avatar.avatar, avatar.previous, now, avatar.dueAt, avatarInvertDark) : []),
+      ...(!avatar && avatarInvertDark !== undefined ? [statement(CHANGE_AVATAR_INVERT_DARK, avatarInvertDark ? 1 : 0, now, botId)] : []),
       ...(rooms === undefined ? [] : botRoomsChange(botId, rooms, now)),
     ])) as unknown[][];
     return revocations.length > 0 && revoked!.length > 0;
@@ -6833,6 +7127,11 @@ export class WorkspaceStore {
     return (await this.db.all(`SELECT 1 FROM users WHERE username = ? AND id <> ?`, username, userId)).length > 0;
   }
 
+  /** Gives `userId` `username`, recording when, unless they have one already. */
+  async giveUsername(userId: UserId, username: string, now: string): Promise<void> {
+    await this.db.run(`UPDATE users SET username = ?, updated_at = ? WHERE id = ? AND username IS NULL`, username, now, userId);
+  }
+
   /**
    * The usernames that start with `start`, whatever their owners' status: a range of the index on them,
    * since `{` sorts after every character a username can have.
@@ -6848,10 +7147,10 @@ export class WorkspaceStore {
    * agent, and its memberships of every open room, or of the open rooms picked, of those there are: of
    * none, for one only administrators' direct messages reach.
    */
-  async createAgent({ id, name, avatar, access, rooms: picked, createdBy, ...setup }: NewStoredAgent, now: string): Promise<void> {
+  async createAgent({ id, name, avatar, avatarInvertDark, access, rooms: picked, createdBy, ...setup }: NewStoredAgent, now: string): Promise<void> {
     const rooms = access === "admin-dms" ? [] : picked;
     await this.db.batch([
-      statement(INSERT_BOT, id, name, null, avatar?.key ?? null, avatar?.variant ?? null, now, now),
+      statement(INSERT_BOT, id, name, null, avatar?.key ?? null, avatar?.variant ?? null, avatarInvertDark ? 1 : 0, now, now),
       ...(access === "everyone" ? [] : [statement(KEEP_AGENT_FOR, access, id)]),
       ...keeping(avatar),
       statement(INSERT_AGENT, id, ...agentColumns(setup), rooms === null ? 1 : 0, createdBy, now),
@@ -6861,14 +7160,16 @@ export class WorkspaceStore {
 
   /**
    * Changes agent `agentId` as `change` has it, in one batch: its name, its avatar, as `changeAvatar` gives
-   * someone theirs, its setup, recording who changed it, and when, whom it's kept for, and the open rooms
-   * it's in: every one, or just the ones picked, keeping the rooms it's in that aren't open, or none at
-   * all, private rooms neither, once only administrators' direct messages reach it.
+   * someone theirs, whether its avatar inverts in dark mode, its setup, recording who changed it, and when,
+   * whom it's kept for, and the open rooms it's in: every one, or just the ones picked, keeping the rooms
+   * it's in that aren't open, or none at all, private rooms neither, once only administrators' direct
+   * messages reach it.
    */
-  async changeAgent(agentId: UserId, { name, setup, access, rooms, avatar, changedBy }: StoredAgentChange, now: string): Promise<void> {
+  async changeAgent(agentId: UserId, { name, setup, access, rooms, avatar, avatarInvertDark, changedBy }: StoredAgentChange, now: string): Promise<void> {
     await this.db.batch([
       ...(name === undefined ? [] : [statement(RENAME_BOT, name, now, agentId)]),
-      ...(avatar ? avatarChange(agentId, avatar.avatar, avatar.previous, now, avatar.dueAt) : []),
+      ...(avatar ? avatarChange(agentId, avatar.avatar, avatar.previous, now, avatar.dueAt, avatarInvertDark) : []),
+      ...(!avatar && avatarInvertDark !== undefined ? [statement(CHANGE_AVATAR_INVERT_DARK, avatarInvertDark ? 1 : 0, now, agentId)] : []),
       statement(CHANGE_AGENT, agentId, ...agentColumns(setup), changedBy, now),
       ...(access === undefined ? [] : [statement(KEEP_AGENT_FOR, keptForOf(access), agentId)]),
       ...(access === "admin-dms" ? leaveEveryRoom(agentId) : rooms === undefined ? [] : roomsChange(agentId, rooms, now)),
@@ -7204,6 +7505,7 @@ export class WorkspaceStore {
       statement(`DELETE FROM push_subscriptions WHERE user_id = ? AND endpoint IS NOT ?`, userId, ended.pushEndpoint),
       statement(`DELETE FROM pending_identities WHERE user_id = ?`, userId),
       statement(`DELETE FROM memberful_connection_codes WHERE user_id = ?`, userId),
+      statement(`DELETE FROM password_resets WHERE user_id = ?`, userId),
       statement(UNLINK_ON_NEW_PASSWORD, userId, emailAddress),
       change,
     ]);
@@ -7286,10 +7588,16 @@ export class WorkspaceStore {
 
   /**
    * Gives someone `avatar`, which R2 has stored under a key reserved for it, or takes theirs away with
-   * null, recording when, and queues R2 deleting the one they had, `previous`, at `dueAt`.
+   * null, recording when, and queues R2 deleting the one they had, `previous`, at `dueAt`. With
+   * `invertDark`, sets whether the avatar inverts in dark mode too; taking the avatar away always clears it.
    */
-  async changeAvatar(userId: UserId, avatar: StoredPicture | null, previous: string | null, now: string, dueAt: number): Promise<void> {
-    await this.db.batch(avatarChange(userId, avatar, previous, now, dueAt));
+  async changeAvatar(userId: UserId, avatar: StoredPicture | null, previous: string | null, now: string, dueAt: number, invertDark?: boolean): Promise<void> {
+    await this.db.batch(avatarChange(userId, avatar, previous, now, dueAt, invertDark));
+  }
+
+  /** Changes whether someone's uploaded avatar inverts its colors in dark mode, recording when. */
+  async changeAvatarInvertDark(userId: UserId, invertDark: boolean, now: string): Promise<void> {
+    await this.db.run(CHANGE_AVATAR_INVERT_DARK, invertDark ? 1 : 0, now, userId);
   }
 
   /**

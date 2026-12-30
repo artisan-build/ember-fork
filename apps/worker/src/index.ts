@@ -93,6 +93,7 @@ import {
   type FollowedThread,
   type FollowedThreads,
   type Involvement,
+  type Me,
   type MemberfulAccount,
   type MemberfulStatus,
   type NewJoinCode,
@@ -178,7 +179,7 @@ import {
   showApp,
   signOutOfApp,
 } from "./apps/api";
-import { answerOutsideAsk, changeOutsideAi, describeOutsideAsk, disconnectOutside, isOutsideRegistration, outsideAction, outsideConnectPage } from "./outside/api";
+import { answerOutsideAsk, changeOutsideAi, changePreviewSites, describeOutsideAsk, disconnectOutside, isOutsideRegistration, outsideAction, outsideConnectPage } from "./outside/api";
 import { CLIENT_DOCUMENT_PATH } from "./apps/oauth";
 import { agentPage, changeAgent, createAgent, deleteAgent, listAgents, listAvailableAgents, removeAgentAvatar, showAgent, tryAgent } from "./assistant/agents";
 import {
@@ -199,7 +200,7 @@ import { avatarTokenOf, showAvatar, storeAvatar } from "./avatars";
 import type { BanProblem } from "./bans";
 import { BodyTooLarge, jsonBodyOf } from "./bodies";
 import { botPage, changeBot, createBot, deleteBot, listBots, resetBotKey, showBot } from "./bots/accounts";
-import { botAction, exception, isBotPath, withoutBotKeys } from "./bots/api";
+import { botAction, exception, isBotFilePath, isBotPath, withoutBotKeys } from "./bots/api";
 import { ADDRESS_HEADER, AUTHORIZED_AT_HEADER, BANNED_HEADER, HANG_HEADER, MESSAGE_GONE, ROOM_HEADER, SESSION_HEADER, USER_HEADER } from "./chat-room";
 import { sharedDb } from "./db";
 import { guestSignIn, type Env } from "./env";
@@ -230,7 +231,8 @@ import {
 } from "./memberful";
 import { deployedMemberfulOf } from "./memberful-api";
 import { askForMemberfulCode, memberfulApiFor, memberfulConnectionCodeDigest, newMemberfulConnectionCode, signInWithMemberfulCode } from "./memberful-codes";
-import { anyOtherPage, formAnswer } from "./pages";
+import { expiredMemberfulMatchCookie, memberfulMatchFor } from "./memberful-match";
+import { anyOtherPage, formAnswer, withCookies } from "./pages";
 import { askForPasswordReset, passwordResetPage, resetPasswordWithCode } from "./password-resets";
 import { DUMMY_DIGEST, passwordHasher } from "./passwords";
 import { webPush } from "./push/keys";
@@ -295,9 +297,12 @@ async function signIn(request: Request, env: Env): Promise<Response> {
  * unknown email address costs a password check too, so the answer's timing doesn't say who has an
  * account. While Memberful is members only, only an administrator signs in with a password. Anyone else
  * whose password checks out goes on to connect their Memberful account, as 202 says, to come back to
- * `returnTo` signed in, until they have one connected, and hears 403 once they have.
+ * `returnTo` signed in, until they have one connected, and hears 403 once they have. When they've just
+ * signed in to a Memberful account with this email address, and the page says the password connects it,
+ * `connectMemberful`, it does as it signs them in, whoever they are, or signs them in as ever when it can't.
+ * The password is then that of whoever has the address as the match writes it (`memberfulMatchFor`).
  */
-async function signInWithPassword({ emailAddress, password, returnTo }: Record<string, unknown>, request: Request, env: Env): Promise<Response> {
+async function signInWithPassword({ emailAddress, password, returnTo, connectMemberful: connects }: Record<string, unknown>, request: Request, env: Env): Promise<Response> {
   // A blank password is refused before any lookup, and so is one longer than the form sends, which
   // nobody can have, or an email address longer than any account's, which the Workspace would otherwise
   // be sent whole.
@@ -308,7 +313,9 @@ async function signInWithPassword({ emailAddress, password, returnTo }: Record<s
     password !== "" &&
     !isPasswordTooLong(password);
   const ip = clientIpOf(request, env) ?? "unknown";
-  const found = await workspace(env).beginSignIn(ip, given ? emailAddress : null);
+  const match = given && connects === true ? await memberfulMatchFor(request, env, emailAddress) : null;
+  const address = given ? (match?.emailAddress ?? emailAddress) : null;
+  const found = await workspace(env).beginSignIn(ip, address);
   if (found === "limited") return problem(429, SIGN_IN_LIMITED);
   if (!given) return problem(401, SIGN_IN_REJECTED);
 
@@ -316,12 +323,17 @@ async function signInWithPassword({ emailAddress, password, returnTo }: Record<s
   const token = newSessionToken();
   const digest = await tokenDigest(token, env.SESSION_SECRET);
   const client = clientOf(request, env);
+  if (match && found && matches) {
+    const connected = await workspace(env).connectMemberfulMatch(match, found, rehash, digest, client);
+    if (typeof connected !== "string") return withCookies(signedIn(request, connected, token), expiredMemberfulMatchCookie(request));
+    console.warn(`Connecting a Memberful account as someone signed in with their password refused: ${connected}`);
+  }
   let user = found && matches ? await workspace(env).startSession(found.userId, found.passwordDigest, rehash, digest, client) : null;
   // Two sign-ins with the same password can arrive together while its digest is one from before
   // scrypt: the first keeps a new digest, and the second finds the one it checked gone. Its password
   // is checked against the digest kept now, which a reset meanwhile would have left unlike it.
-  if (!user && found && matches && rehash !== null && given) {
-    const kept = await workspace(env).passwordKept(emailAddress);
+  if (!user && found && matches && rehash !== null && address !== null) {
+    const kept = await workspace(env).passwordKept(address);
     if (kept && (await passwordHasher(env).verify(password, kept.passwordDigest)).matches) {
       user = await workspace(env).startSession(kept.userId, kept.passwordDigest, null, digest, client);
     }
@@ -331,8 +343,11 @@ async function signInWithPassword({ emailAddress, password, returnTo }: Record<s
     return connecting ? connectionAnswer(connecting) : problem(403, signInNeededWith(user));
   }
   if (!user) return problem(401, SIGN_IN_REJECTED);
-  return json({ user }, { status: 201, headers: { "Set-Cookie": sessionCookie(request, token) } });
+  return signedIn(request, user, token);
 }
+
+/** The answer that signs this browser in as `user`, with the session `token` opens. */
+const signedIn = (request: Request, user: Me, token: string) => json({ user }, { status: 201, headers: { "Set-Cookie": sessionCookie(request, token) } });
 
 /**
  * Signs someone in with just a name, as someone new every time, when EMBER_GUEST_SIGN_IN allows it,
@@ -350,7 +365,7 @@ async function signInGuest(given: unknown, request: Request, env: Env): Promise<
   if (user === "agent's name") return problem(422, agentsName(name));
   if (user === "blocked words") return problem(422, BLOCKED_WORDS_REFUSED);
   if (typeof user === "string") return problem(403, signInNeededWith(user));
-  return json({ user }, { status: 201, headers: { "Set-Cookie": sessionCookie(request, token) } });
+  return signedIn(request, user, token);
 }
 
 /**
@@ -876,7 +891,7 @@ async function changeProfile(request: Request, env: Env): Promise<Response> {
     if (isPasswordTooLong(currentPassword) || !(await passwordHasher(env).verify(currentPassword, checked)).matches) return problem(422, CURRENT_PASSWORD_WRONG);
   }
   const passwordDigest = password ? await passwordHasher(env).hash(password) : null;
-  const yours = await workspace(env).changeProfile(credentials, rest, passwordDigest, checked, pushSubscriptionEndpoint || null, memberfulSite);
+  const yours = await workspace(env).changeProfile(credentials, rest, passwordDigest, checked, pushSubscriptionEndpoint || null, memberfulSite, urlOf(request).origin);
   if (!yours) return problem(401, "Not signed in");
   if (yours === "memberful") return problem(422, PASSWORD_WITH_MEMBERFUL);
   if (yours === "sso") return problem(422, PASSWORD_WITH_SSO);
@@ -1882,6 +1897,7 @@ function apiAction(request: Request, env: Env, pathname: string): (() => Respons
   const appTools = pathname.match(/^\/api\/account\/apps\/([^/]+)\/tools$/);
   if (appTools && request.method === "POST") return () => readAppTools(request, env, appTools[1]!);
   if (pathname === "/api/account/outside_ai" && request.method === "PUT") return () => changeOutsideAi(request, env);
+  if (pathname === "/api/account/outside_ai/preview_sites" && request.method === "PUT") return () => changePreviewSites(request, env);
   if (pathname === "/api/account/huddles" && request.method === "PUT") return () => saveHangs(request, env);
   if (pathname === "/api/account/huddles" && request.method === "DELETE") return () => forgetHangs(request, env);
   if (pathname === "/api/account/huddles/relay" && request.method === "PUT") return () => saveHangRelay(request, env);
@@ -2081,7 +2097,7 @@ async function route(request: Request, env: Env, pathname: string): Promise<Resp
   const write = request.method !== "GET" && request.method !== "HEAD";
   // Nor is an app's authorization server, reading who Ember is.
   if (pathname === CLIENT_DOCUMENT_PATH && !write) return clientDocument(request);
-  // Nor are a room's files, to whoever has the address, whatever their browser.
+  // Nor are a room's files, to the people in the room, whatever their browser.
   // Nor are the AI apps that connect to Ember, whose requests carry a token of their own, or nothing.
   const outside = outsideAction(request, env, pathname);
   if (outside) return write && isOutsideRegistration(pathname) && (await isFromBannedAddress(request, env)) ? tooManyRequests() : outside();
@@ -2151,9 +2167,10 @@ export default {
     if (!isHttps(request) && requiresHttps(request, env)) return redirectToHttps(request);
     const { pathname } = urlOf(request);
     // /up skips Campfire's before-actions, being Rails' health check, so it's never checked and carries
-    // no version, and Active Storage's files, which Campfire's controllers don't serve, carry none either.
+    // no version, and Active Storage's files, which Campfire's controllers don't serve, carry none either,
+    // whether a browser or a bot opens them.
     const isUp = isUpPath(pathname) && (request.method === "GET" || request.method === "HEAD");
-    const isFile = fileAddressOf(pathname) !== null;
+    const isFile = fileAddressOf(pathname) !== null || isBotFilePath(pathname);
     const response = isUp ? up(request) : await route(request, env, pathname).catch((error: unknown) => failure(request, pathname, error));
     return withHeaders(response, request, env, { version: !isUp && !isFile, policy: !isFile });
   },
