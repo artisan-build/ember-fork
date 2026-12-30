@@ -458,6 +458,7 @@ describe("Phase 3 Vercel runtime end-to-end", () => {
     expect(aliceSetCookie).toContain("Secure");
     expect(aliceSetCookie).toContain("HttpOnly");
     const aliceCookie = aliceSetCookie!.split(";")[0]!;
+    const { user: alice } = (await setupRes.json()) as { user: { id: string } };
 
     // 3. Bootstrap surfaces Vercel HostInfo + CSP connect-src + SPA HTML on `/`.
     const bootstrapRes = await edgeFetch("/api/bootstrap", {
@@ -582,39 +583,42 @@ describe("Phase 3 Vercel runtime end-to-end", () => {
     expect(searchFound).toBe(true);
 
     // 6. Direct-to-Private-Blob upload + zero-copy Range 206 download (0 file bytes on relay).
-    const uploadStart = await edgeFetch(`/api/rooms/${roomId}/uploads`, {
-      method: "POST",
-      headers: { Cookie: aliceCookie, "Content-Type": "application/json" },
-      body: JSON.stringify({
-        name: "pixel.png",
-        type: "image/png",
-        size: TINY_PNG.byteLength,
-        clientMessageId: randomUUID(),
-      }),
-    });
-    expect(uploadStart.status).toBe(201);
-    const plan = (await uploadStart.json()) as {
-      id: string;
-      direct: { target: { url: string; method: string } };
-    };
+    const uploadAsAlice = async (uploadRoomId: string): Promise<string> => {
+      const uploadStart = await edgeFetch(`/api/rooms/${uploadRoomId}/uploads`, {
+        method: "POST",
+        headers: { Cookie: aliceCookie, "Content-Type": "application/json" },
+        body: JSON.stringify({
+          name: "pixel.png",
+          type: "image/png",
+          size: TINY_PNG.byteLength,
+          clientMessageId: randomUUID(),
+        }),
+      });
+      expect(uploadStart.status).toBe(201);
+      const plan = (await uploadStart.json()) as {
+        id: string;
+        direct: { target: { url: string; method: string } };
+      };
 
-    const directPut = await fetch(plan.direct.target.url, {
-      method: plan.direct.target.method,
-      headers: { "Content-Type": "image/png" },
-      body: TINY_PNG,
-    });
-    expect(directPut.status).toBe(200);
+      const directPut = await fetch(plan.direct.target.url, {
+        method: plan.direct.target.method,
+        headers: { "Content-Type": "image/png" },
+        body: TINY_PNG,
+      });
+      expect(directPut.status).toBe(200);
 
-    const completeRes = await edgeFetch(`/api/rooms/${roomId}/uploads/${plan.id}/complete`, {
-      method: "POST",
-      headers: { Cookie: aliceCookie, "Content-Type": "application/json" },
-      body: JSON.stringify({}),
-    });
-    expect(completeRes.status).toBe(201);
-    const completed = (await completeRes.json()) as {
-      attachment?: { url: string };
+      const completeRes = await edgeFetch(`/api/rooms/${uploadRoomId}/uploads/${plan.id}/complete`, {
+        method: "POST",
+        headers: { Cookie: aliceCookie, "Content-Type": "application/json" },
+        body: JSON.stringify({}),
+      });
+      expect(completeRes.status).toBe(201);
+      const completed = (await completeRes.json()) as {
+        attachment?: { url: string };
+      };
+      return new URL(completed.attachment!.url, originHeader).pathname;
     };
-    const filePath = new URL(completed.attachment!.url, originHeader).pathname;
+    const filePath = await uploadAsAlice(roomId);
 
     const outCountBeforeDownload = relay.publishedOut.length;
     const rangeRes = await edgeFetch(filePath, {
@@ -632,7 +636,36 @@ describe("Phase 3 Vercel runtime end-to-end", () => {
     expect(downloadOutEnvelopes.some((m) => m.type === "http.res.chunk")).toBe(false);
     expect(blobServer.getHits.some((h) => h.authorized && h.range === "bytes=0-15")).toBe(true);
 
-    // 7. Proactive 1012 cutoff rotation + `?since=` replay loses 0 messages.
+    // 7. Files are private to their room: Bob, who isn't in Alice's closed room, and someone signed out
+    //    are refused before Private Blob is read, and only Alice's own browser may keep the file.
+    const closedRoomRes = await edgeFetch("/api/rooms", {
+      method: "POST",
+      headers: { Cookie: aliceCookie, "Content-Type": "application/json" },
+      body: JSON.stringify({ name: "Without Bob", kind: "closed", memberIds: [alice.id] }),
+    });
+    expect(closedRoomRes.status).toBe(201);
+    const closedRoomJson = (await closedRoomRes.json()) as { room: { id: string } };
+    const privatePath = await uploadAsAlice(closedRoomJson.room.id);
+
+    const outCountBeforeRefusals = relay.publishedOut.length;
+    const getHitsBeforeRefusals = blobServer.getHits.length;
+    const notInRoomRes = await edgeFetch(privatePath, { headers: { Cookie: bobCookie } });
+    expect(notInRoomRes.status).toBe(404);
+    expect(await notInRoomRes.text()).toBe("");
+    const signedOutRes = await edgeFetch(privatePath, { redirect: "manual" });
+    expect(signedOutRes.status).toBe(302);
+    expect(signedOutRes.headers.get("location")).toBe(`${originHeader}/session/new`);
+    const refusalEnvelopes = relay.publishedOut.slice(outCountBeforeRefusals).map((e) => e.msg);
+    expect(refusalEnvelopes.some((m) => m.type === "http.res.blob")).toBe(false);
+    expect(blobServer.getHits.length).toBe(getHitsBeforeRefusals);
+
+    const inRoomRes = await edgeFetch(privatePath, { headers: { Cookie: aliceCookie } });
+    expect(inRoomRes.status).toBe(200);
+    expect(Buffer.from(await inRoomRes.arrayBuffer()).equals(TINY_PNG)).toBe(true);
+    expect(inRoomRes.headers.get("cache-control")).toContain("private");
+    expect(inRoomRes.headers.get("vary")).toContain("Cookie");
+
+    // 8. Proactive 1012 cutoff rotation + `?since=` replay loses 0 messages.
     const rotatingGw = new EmberWsGateway({
       relay,
       cutoffMinMs: 250,
@@ -697,7 +730,7 @@ describe("Phase 3 Vercel runtime end-to-end", () => {
     expect(matched[0]?.body).toContain("sent-during-1012-rotation");
     rotWs2.close();
 
-    // 8. Schedule a future message (DO alarm) -> Daemon #1 graceful SIGTERM -> Daemon #2 boot -> alarm fires + stale lease fenced!
+    // 9. Schedule a future message (DO alarm) -> Daemon #1 graceful SIGTERM -> Daemon #2 boot -> alarm fires + stale lease fenced!
     const oldLease = activeDaemon.daemon.currentLease!;
     const scheduledClientId = randomUUID();
     const sendAt = new Date(Date.now() + 900).toISOString();

@@ -183,7 +183,9 @@ describe("Tier 2 Area E: Node Server & Standalone Loader Boundary & Corner Cases
     const posted = (await putRes.json()) as { attachment: { url: string; byteSize: number } };
     expect(posted.attachment.byteSize).toBe(size);
 
-    const downloadRes = await fetch(`${server.url}${posted.attachment.url}`);
+    const downloadRes = await fetch(`${server.url}${posted.attachment.url}`, {
+      headers: { Cookie: client.cookieHeader()! },
+    });
     expect(downloadRes.status).toBe(200);
     const downloaded = new Uint8Array(await downloadRes.arrayBuffer());
     expect(downloaded.byteLength).toBe(size);

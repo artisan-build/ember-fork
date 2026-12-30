@@ -21,7 +21,7 @@ import {
   type ThreadRepliesPage,
   type ThreadReplyCreated,
 } from "@ember/protocol";
-import { botSlackPath, type BotAnswer, type Bots } from "@ember/protocol/bots";
+import { botMessagesPath, botSlackPath, type BotAnswer, type Bots } from "@ember/protocol/bots";
 import { HangCloseCode } from "@ember/protocol/hangs";
 import type { HandledReports, Reports } from "@ember/protocol/reports";
 import {
@@ -913,6 +913,35 @@ export async function runFeatureMatrix(
       },
     );
 
+    await runner.check(
+      "Phase 2",
+      "6. Files & Private Blob",
+      "Closed-room file opens for its members only (member 200 private, non-member 404, signed out 302 to sign in)",
+      async () => {
+        const bytes = createSolidPng(48, 48, 200, 60, 90);
+        const uploaded = await client.uploadFile(userA.session, closedRoom.id, {
+          name: `private-${tag}.png`,
+          type: "image/png",
+          bytes,
+        });
+        const url = uploaded.message.attachment?.url;
+        assert(url !== undefined, "missing attachment on closed-room file message");
+
+        // The member asks first, so an edge cache that kept the answer would hand it to the two after them.
+        const member = await client.request(url, { method: "GET", session: userB.session, expected: [200] });
+        assert(sha256Hex(new Uint8Array(await member.arrayBuffer())) === sha256Hex(bytes), "member download SHA-256 mismatch");
+        const cacheControl = member.headers.get("cache-control") ?? "";
+        assert(cacheControl.includes("private"), `closed-room file is cacheable by anyone: "${cacheControl}"`);
+
+        const nonMember = await client.request(url, { method: "GET", session: userC.session, expected: [404] });
+        await nonMember.arrayBuffer();
+        const signedOut = await client.request(url, { method: "GET", expected: [302] });
+        await signedOut.arrayBuffer();
+        const location = signedOut.headers.get("location") ?? "";
+        assert(location.endsWith("/session/new"), `signed-out download redirected to "${location}"`);
+      },
+    );
+
     // =========================================================================
     // Group 7 — Profile, Avatars & Personal Preferences
     // =========================================================================
@@ -991,7 +1020,7 @@ export async function runFeatureMatrix(
     // =========================================================================
     // Group 8 — Bots & Webhooks
     // =========================================================================
-    await runner.check("Phase 2", "8. Bots & Webhooks", "Create bot with avatar -> list/patch -> Slack webhook card -> rotate key -> delete", async () => {
+    await runner.check("Phase 2", "8. Bots & Webhooks", "Create bot with avatar -> list/patch -> Slack webhook card -> open room file -> rotate key -> delete", async () => {
       const botAvatar = { name: "bot.png", type: "image/png", bytes: createSolidPng(64, 64, 50, 190, 120) };
       const form = buildUserForm({ name: `StressBot-${tag}` }, botAvatar);
       const createRes = await client.request("/api/account/bots", {
@@ -1037,6 +1066,21 @@ export async function runFeatureMatrix(
         await slackRes.text();
         await cardWaiter;
 
+        // A bot has no session, so its messages give each file an address that opens it for the bot's key
+        const fileBytes = createPatternBuffer(2048, 0x2b7e_1516);
+        const uploaded = await client.uploadFile(userA.session, openRoom.id, {
+          name: `for-bot-${tag}.bin`,
+          type: "application/octet-stream",
+          bytes: fileBytes,
+        });
+        const { data: botMessages } = await client.getJson<Array<{ id: string; attachment?: { url: string } }>>(
+          botMessagesPath(openRoom.id, bot.key),
+        );
+        const botFileUrl = botMessages.find((m) => m.id === uploaded.message.id)?.attachment?.url;
+        assert(botFileUrl !== undefined, "bot's messages give no address for the room's file");
+        const botFile = await client.request(botFileUrl, { method: "GET", expected: [200] });
+        assert(sha256Hex(new Uint8Array(await botFile.arrayBuffer())) === sha256Hex(fileBytes), "bot download SHA-256 mismatch");
+
         // Rotate bot key -> old key rejected, new key accepted
         const oldKey = bot.key;
         const { data: rotated } = await client.json<BotAnswer>(
@@ -1054,6 +1098,8 @@ export async function runFeatureMatrix(
           expected: [401, 403, 404],
         });
         await rejected.text();
+        const staleBotFile = await client.request(botFileUrl, { method: "GET", expected: [401] });
+        await staleBotFile.text();
 
         const rotatedRes = await client.request(botSlackPath(openRoom.id, rotated.bot.key), {
           method: "POST",
@@ -1524,6 +1570,18 @@ export async function runFeatureMatrix(
         bigRoom.close();
       }
     });
+
+    const forgedHostCheck = "Forged X-Forwarded-Host never becomes Ember's own address";
+    if (client.origin.startsWith("https://")) {
+      await runner.check("Phase 2", "12. Gateway Hardening", forgedHostCheck, async () => {
+        const { data } = await client.getJson<{ client_id: string }>("/oauth/client.json", {
+          headers: { "X-Forwarded-Host": "evil.invalid" },
+        });
+        assert(new URL(data.client_id).origin === client.origin, `Ember took "${data.client_id}" for its own address`);
+      });
+    } else {
+      runner.skip("Phase 2", "12. Gateway Hardening", forgedHostCheck, "Vercel's edge sets the header, and none is in front of a local run");
+    }
 
     return { openRoom, closedRoom, searchSentinel };
   } finally {
