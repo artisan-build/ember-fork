@@ -97,6 +97,11 @@ import userWebsites from "../migrations/0096_user_websites.sql";
 import threadFollows from "../migrations/0097_thread_follows.sql";
 import roomEventThreads from "../migrations/0098_room_event_threads.sql";
 import replyTimes from "../migrations/0099_reply_times.sql";
+import avatarInvertDark from "../migrations/0100_avatar_invert_dark.sql";
+import emailRequestBuckets from "../migrations/0101_email_request_buckets.sql";
+import emailCodeWindows from "../migrations/0102_email_code_windows.sql";
+import claimedAccounts from "../migrations/0103_claimed_accounts.sql";
+import scheduledAuthorizedAt from "../migrations/0104_scheduled_authorized_at.sql";
 import searchIndex from "../search-migrations/0001_search_index.sql";
 import searchResults from "../search-migrations/0002_search_results.sql";
 import searchFilters from "../search-migrations/0003_search_filters.sql";
@@ -224,6 +229,11 @@ export const MIGRATIONS: Migration[] = [
   { name: "0097_thread_follows.sql", scope: "workspace", sql: threadFollows },
   { name: "0098_room_event_threads.sql", scope: "room", sql: roomEventThreads },
   { name: "0099_reply_times.sql", scope: "room", sql: replyTimes },
+  { name: "0100_avatar_invert_dark.sql", scope: "workspace", sql: avatarInvertDark },
+  { name: "0101_email_request_buckets.sql", scope: "workspace", sql: emailRequestBuckets },
+  { name: "0102_email_code_windows.sql", scope: "workspace", sql: emailCodeWindows },
+  { name: "0103_claimed_accounts.sql", scope: "workspace", sql: claimedAccounts },
+  { name: "0104_scheduled_authorized_at.sql", scope: "room", sql: scheduledAuthorizedAt },
 ];
 
 /**
@@ -244,21 +254,40 @@ export const SEARCH_MIGRATIONS: Migration[] = [
 
 /**
  * Applies the migrations for `scope` that a Durable Object's storage is missing, recording each in
- * the table wrangler keeps for D1. Rooms from before this table existed ran 0001 already; it only
- * creates what's missing, so it runs again harmlessly and is recorded.
+ * the table wrangler keeps for D1, and then the storage's version, the names of the scope's migrations
+ * it has caught up to, so that an object that's up to date reads that one row as it opens rather than
+ * every migration's name. Any other version, a later release's that a Worker rolled back finds, or a
+ * branch's with as many migrations but not the same ones, has it read every name again, so none it
+ * lacks is skipped. Rooms from before `d1_migrations` existed ran 0001 already; it only creates
+ * what's missing, so it runs again harmlessly and is recorded.
  */
 export function migrate(storage: DurableObjectStorage, scope: Scope): void {
+  const migrations = (scope === "search" ? SEARCH_MIGRATIONS : MIGRATIONS).filter((migration) => migration.scope === scope);
+  const version = migrations.map((migration) => migration.name).join(" ");
+  if (versionOf(storage, scope) === version) return;
   storage.sql.exec(`CREATE TABLE IF NOT EXISTS d1_migrations (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     name TEXT UNIQUE,
     applied_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP NOT NULL
   )`);
   const applied = new Set(storage.sql.exec<{ name: string }>("SELECT name FROM d1_migrations").toArray().map((row) => row.name));
-  for (const migration of scope === "search" ? SEARCH_MIGRATIONS : MIGRATIONS) {
-    if (migration.scope !== scope || applied.has(migration.name)) continue;
+  for (const migration of migrations) {
+    if (applied.has(migration.name)) continue;
     storage.transactionSync(() => {
       storage.sql.exec(migration.sql);
       storage.sql.exec("INSERT INTO d1_migrations (name) VALUES (?)", migration.name);
     });
   }
+  storage.sql.exec(
+    "INSERT INTO migration_versions (scope, version) VALUES (?, ?) ON CONFLICT (scope) DO UPDATE SET version = excluded.version",
+    scope,
+    version,
+  );
+}
+
+/** The names of the migrations for `scope` that `storage` last caught up to, or undefined if it never kept them. */
+function versionOf(storage: DurableObjectStorage, scope: Scope): string | undefined {
+  storage.sql.exec("CREATE TABLE IF NOT EXISTS migration_versions (scope TEXT PRIMARY KEY, version TEXT NOT NULL)");
+  const [kept] = storage.sql.exec<{ version: string }>("SELECT version FROM migration_versions WHERE scope = ?", scope).toArray();
+  return kept?.version;
 }

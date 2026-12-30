@@ -147,6 +147,28 @@ lowercase hexadecimal characters, open `/first_run#token=<your token>`. Use your
 address for setup through a reverse proxy. The Node server requires a setup credential even when
 it listens on loopback.
 
+The server listens on 127.0.0.1, port 8787, where only this computer reaches it; `HOST` and `PORT`
+change that. Ember puts its own address in what it sends, such as the links in its emails. On
+Cloudflare that's the address it was reached at, but a Node server knows only the host each request
+claims, so `PUBLIC_ORIGIN` gives it, such as `https://chat.example.com`. Without one, Ember answers
+only at localhost, as `wrangler dev` does: a request naming any other host gets 421 Misdirected
+Request, and with `HOST` set to anything but a loopback address, such as `0.0.0.0`, the server won't
+start.
+
+Behind a reverse proxy, set `PUBLIC_ORIGIN` to the address people use, and `TRUST_PROXY` to where
+the proxy connects from: `loopback`, IP addresses and CIDR ranges separated by commas, or `true` for
+anything that connects. Ember then takes each person's IP address, for bans and the limits on
+signing in, from the proxy's `X-Forwarded-For` or `Forwarded`; without `TRUST_PROXY`, everyone seems
+to come from the proxy, and those headers count from nobody. To take it from another header the proxy
+sets, such as `X-Real-IP`, name it in `CLIENT_IP_HEADER`: Ember reads it the same way, from the right,
+past the proxies `TRUST_PROXY` names. Once `PUBLIC_ORIGIN` is set, no header changes Ember's address:
+
+```sh
+HOST=127.0.0.1 PUBLIC_ORIGIN=https://chat.example.com TRUST_PROXY=loopback ASSETS_DIR=../web/dist \
+  DB_URL=file:/srv/ember/ember.db SEARCH_DB_URL=file:/srv/ember/search.db FILES_DIR=/srv/ember/files \
+  SESSION_SECRET=<your secret> EMBER_SETUP_PASSWORD=<your setup password> pnpm --filter @ember/node-host start
+```
+
 ### Updating
 
 Ember publishes [releases](https://github.com/NYLLON-SOFTWARE/ember/releases), and a copy
@@ -175,11 +197,11 @@ request names that full commit so it can be reviewed independently of the tag. M
 the update, as every push to `main` does, and that's all: each room's and the
 workspace's tables bring themselves up to date the first time they open. A page left open goes on
 running the Ember it loaded, so within a minute of the deploy while it's shown, or as it's shown
-again, it says **Ember has been updated**, with **Reload** to load the update. Closing the pull request
-instead turns that release down until the next, whose pull request brings its changes too. Workers
-Builds builds each pull request's branch as a Preview, and the pull request shows whether it built;
-that's all a Preview is for, since `wrangler.jsonc` gives Previews none of Ember's bindings and no
-address.
+again, it says **Ember has been updated**, with **Reload** to load the update, which signing in on
+such a page does by itself. Closing the pull request instead turns that release down until the next,
+whose pull request brings its changes too. Workers Builds builds each pull request's branch as a
+Preview, and the pull request shows whether it built; that's all a Preview is for, since
+`wrangler.jsonc` gives Previews none of Ember's bindings and no address.
 
 Ember tells its administrators too: while a newer release is out, Admin on the rail has a dot, and
 General, in Community settings, names the release, with its notes and how to update. For a copy the
@@ -230,13 +252,13 @@ Before a release with big changes, Ember may publish betas of it, such as `v0.5.
 [releases page](https://github.com/NYLLON-SOFTWARE/ember/releases), marked as
 pre-releases, for trying what's coming. Nobody gets one without asking: Update Ember brings a copy
 releases alone, and a copy whose update script predates betas, as Ember 0.4.2's and earlier do,
-doesn't see them at all. While a beta is out ahead of the newest release, General offers it to any
-Ember it's newer than, in a reddish box of its own under the Ember card, since a beta is
-experimental: **Ember 0.6 beta 1 is out to try**, with its notes and how to try it. The box is there
-beside a release to update to, so that a new beta isn't missed, but not on an earlier beta no release
-has passed, whose card says the new beta is available, as Update Ember brings it. Admin on the rail
-has no dot for the box. To know, the Worker asks GitHub for Ember's tags as `git ls-remote` does,
-with its check for the latest release, telling it nothing but the version it is.
+doesn't see them at all. General's Ember card speaks of public releases alone, saying on the newest
+**You are current with the latest public released build.**, and betas live apart, in a red Beta
+section under it that warns they're the riskier choice. While a beta is out ahead of the newest
+release, the section offers it to any Ember it's newer than: **Ember 0.6 beta 1 is out to try**, with
+its notes and how to try it, beside any release to update to, so that a new beta isn't missed. Admin
+on the rail has no dot for it. To know, the Worker asks GitHub for Ember's tags as `git ls-remote`
+does, with its check for the latest release, telling it nothing but the version it is.
 
 To try a beta:
 
@@ -272,13 +294,14 @@ To try a beta:
 
 A copy that runs a beta is offered the betas after it, then the release, each as a pull request like
 any update's, and from then on releases alone, until it asks for a beta again. A pull request for a
-beta it asked for stays open until a release passes it. Its General says it's a beta, ahead of the
-newest release, and the newest beta until a later one is out, which it says is available, then the
-release, as Admin's dot does, beside the box for any beta out ahead of it. General learned of betas
-in 0.5 beta 2, so 0.5 beta 1's says nothing of the betas after it, though Update Ember and the beta
-workflow bring them. A beta's migrations count as released ones, so a copy goes from beta to beta to
-release as it does from release to release, and reverting a beta's update leaves tables the release
-before it still works with.
+beta it asked for stays open until a release passes it. Its General's card names the newest public
+release, which it's ahead of, while the Beta section says it's a beta, and the newest until a later
+one is out, which the section says is available, as Admin's dot does, with a link to running Update
+Ember. Once its release is out, the card offers that, beside the section for any beta out ahead of
+it. General learned of betas in 0.5 beta 2, so 0.5 beta 1's says nothing of the betas after it,
+though Update Ember and the beta workflow bring them. A beta's migrations count as released ones,
+so a copy goes from beta to beta to release as it does from release to release, and reverting a
+beta's update leaves tables the release before it still works with.
 
 ### The build's token
 
@@ -492,18 +515,20 @@ Secret, since a deploy takes away plain text ones. `pnpm run deploy` uploads the
 environment has them, so the Preview workflow passes the corresponding `DEPLOY_` secrets from the `preview` environment through.
 
 While it's on, the sign-in page offers Member? Sign in with Memberful under its form. Someone with an
-active subscription, or the all access pass, signs in as the person their Memberful account is
-linked to, or else joins as a new member, in every open room, and goes on from a welcome page where
-they choose their photo, name and username, which starts as their name in lowercase letters and
-numbers. Everyone else joins and signs in as before. Accounts are linked by the Memberful site and
-the member's id there, not by email address, since Memberful lets anyone register an address without
-proving it's theirs: someone new whose Memberful email address someone here has already is turned
-away, and asked to sign in with their password, unless a code Ember emailed proved the address theirs,
-below. At another address, even the same site's, every member would be someone new, so once anyone
-has signed in with Memberful, Set up Memberful keeps the site, asking only for its keys, and a
-`MEMBERFUL_URL` should keep it too. Turning Memberful off stops anyone new joining with it, but
-whoever signed in with it has no password, so they keep signing in with it, and the sign-in page
-keeps offering it, while Ember has the keys.
+active subscription, or the all access pass, signs in as the person their Memberful account is linked
+to, or else joins as a new member, in every open room, and goes on from a welcome page where they
+choose their photo, name and username, which starts as their name in lowercase letters and numbers.
+Everyone else joins and signs in as before. Accounts are linked by the Memberful site and the member's
+id there, not by email address, since Memberful lets anyone register an address without proving it's
+theirs: someone new whose Memberful email address someone here has already is asked for that person's
+password, unless a code Ember emailed proved the address theirs, below. The password signs them in and
+connects the two accounts, so it's asked for once: from then on Memberful signs them in by itself, and
+their membership counts as anyone's, Members only or not. The browser keeps the Memberful account
+meanwhile, sealed under `SESSION_SECRET`, for ten minutes. At another address, even the same site's,
+every member would be someone new, so once anyone has signed in with Memberful, Set up Memberful keeps
+the site, asking only for its keys, and a `MEMBERFUL_URL` should keep it too. Turning Memberful off
+stops anyone new joining with it, but whoever signed in with it has no password, so they keep signing
+in with it, and the sign-in page keeps offering it, while Ember has the keys.
 
 While Ember can send email, below, and has the custom app's API key, which Set up Memberful always
 has, and the deployment's secrets have as `MEMBERFUL_API_KEY`, Sign in with Memberful asks for the
@@ -523,11 +548,21 @@ Since the code proves the address is the member's, it also signs in someone here
 address theirs too, by joining with an invitation or Email domain's link, which Ember emailed to it,
 and hasn't changed it since: their Memberful account is connected to theirs, as connecting it from
 their profile does, below, so their membership counts as anyone's from then on, and they keep their
-password. Anyone else here with the address is asked for their password instead, as on Memberful's
-page: an administrator, who connects Memberful from their profile, and someone whose address nothing
-proved, such as one who joined with the join link, where anyone can type a colleague's address. Only a
-member with an active membership is connected this way, and never to an account connected to another
-member of the site already.
+password. Anyone else here with the address is asked for their password first, as on Memberful's page,
+which connects it: an administrator, whom an address alone never connects, and someone whose address
+nothing proved, such as one who joined with the join link, where anyone can type a colleague's
+address. Only a member with an active membership is connected this way, and never to an account
+connected to another member of the site already. Whoever is connected without a username, as people
+who joined with a password are until they pick one, gets one made from their name.
+
+While Memberful is members only, below, the code is how everyone signs in, so it's enough for those two
+too, and nobody is asked for a password. An administrator, whose password a code emailed to the same
+address resets anyway, is connected as they are, and keeps their password. An account whose address
+nothing proved becomes the address's owner's alone, since someone else may have typed it: its password,
+its sessions on other devices, and the apps connected as it all end, and its rooms and messages stay.
+A message scheduled before then isn't sent when it's due, but waits in its room for the owner to send,
+move or delete. Someone who signs in on Memberful's page instead is sent back for a code, not a
+password.
 
 Members only, under Memberful, keeps Ember to the site's members: the sign-in page offers Sign in
 with Memberful in place of its form, asking for a code itself while Ember emails them, Open, the join
@@ -535,13 +570,13 @@ link and signing in with just a name are off, and only administrators and the pe
 in with a password, who need no membership. Sessions people have go on, and turning it off brings the
 other ways and passwords back.
 
-While Memberful is members only, someone with an account from before connects their Memberful
-account to it with their password: from the Memberful section of their profile, or as they sign in
-with their password, which asks them to connect one until they have. Memberful sends them back
-signed in as themselves, and from then on they sign in with Memberful, and their membership counts
-as anyone's. A connection is good for one try within ten minutes, and a new password, theirs or a
-reset, forgets the ones the old one started. Administrators, and the people they invite, can connect
-one too, and sign in either way.
+While Memberful is members only, someone with an account from before connects their Memberful account
+to it with their password: from the Memberful section of their profile, or as they sign in with their
+password, which asks them to connect one until they have, unless they signed in with Memberful first,
+as above. Memberful sends them back signed in as themselves, and from then on they sign in with
+Memberful, and their membership counts as anyone's. A connection is good for one try within ten
+minutes, and a new password, theirs or a reset, forgets the ones the old one started. Administrators,
+and the people they invite, can connect one too, and sign in either way.
 
 While Ember emails codes to sign in with, above, the profile's Memberful section asks for one too:
 with their password, Email me a code emails the address their Memberful account has, their own to
@@ -727,9 +762,11 @@ either provider, enters its settings and the From address Ember's email comes fr
 community's name unless it names another), and clicks **Save changes** directly on the page. Once
 saved, **Send me a test email** sends a test email to the administrator's own address to verify
 delivery, and **Stop sending email** clears the From address, stopping Ember from emailing anything
-until a From address is saved again (without forgetting a saved Resend API key). While Ember can't
-send email, Membership's Email domain, Invite by email and Memberful cards link directly to **Email**
-in Admin.
+until a From address is saved again (without forgetting a saved Resend API key). First-run setup also
+offers to configure email right after creating the administrator account (with **Not now** to skip).
+While Ember can't send email, a persistent notifications area at the top of Community settings warns
+administrators across every Admin tab — and Membership's Email domain, Invite by email and Memberful
+cards link directly to **Email** in Admin.
 
 With Resend, which sends 3,000 emails a month, at most 100 a day, for free, on Workers Free too:
 
@@ -793,6 +830,10 @@ pnpm exec wrangler secret put VAPID_PRIVATE_KEY
 Without them push is off, and `/api/health` tells an administrator why. Keep the pair once people
 use it: browsers subscribe with its public key, so a new pair leaves everyone to turn notifications
 on again. A pair from Campfire's `VAPID_PUBLIC_KEY` and `VAPID_PRIVATE_KEY` works as it is.
+
+Each person turns notifications on in each of their browsers, with the bell in a room's header. While
+push is on, Ember also offers them once, as it first opens as an installed app, where the bell is
+easily missed. Not now leaves them to the bell.
 
 A new message is pushed from its room's Durable Object as the room tells the Workspace of it, to the
 subscriptions of the members who aren't viewing the room and want to hear of it: each person keeps
@@ -1467,6 +1508,15 @@ with nothing.
   it as sent by an app. It mentions nobody and goes to no bot, so it calls neither @ember, an agent
   nor a bot's webhook, even in a direct message with one, and one person's apps send at most 20
   messages a minute between them. An app that asks for nothing by name only reads.
+- **Its links show plain, unless they're to a site administrators list** under **Link previews** on the
+  Outside AI card. The first link to one gets a preview below the message, as a link someone pastes
+  does. No site is listed until an administrator lists one, and up to 100 can be. Ember opens a link to
+  preview it, and an app can be misled by what it reads, so one it was led to write could carry private
+  messages to whoever runs that address, with nobody clicking it: list only sites you'd trust with
+  them. A site is one host, with or without `www.`. Its other subdomains are listed by themselves, since
+  on a host such as `github.io` each is someone else's. A listed site's page that redirects is followed
+  only to sites that are listed too. Posts on X are read from `fxtwitter.com`, as they are for a link
+  someone pastes, so that's the site to list for them.
 - **Their direct messages and private rooms are theirs to let it into.** The page that asks has a
   box for them, left clear unless they tick it, as Slack's scopes keep direct messages and private
   channels apart from channels. Ticked, the app lists, reads, searches and, if it may send, sends in
@@ -1841,14 +1891,22 @@ link in Membership. Leave the box unchecked to deploy an update to an existing d
 ### Resetting a password
 
 While Ember can send email, above, someone who forgot their password resets it themselves: the
-sign-in page's "Forgot your password? Reset it" opens `https://<Ember's address>/passwords/new`,
-where they give their email address, and Ember emails them an 8-digit code. The code works for 15
-minutes, 5 tries and only until a newer one is sent, and with it they choose a new password, which
-signs them in and ends their other sessions. The page says the same whether or not the address has an
-account. Ember emails an address at most 3 times an hour, counting Email domain's links, and until
-Ember has Turnstile's keys, each network can ask for 10 codes an hour. Each try of a code counts
-against sign-in's limit, 10 tries from a network in 3 minutes. A network is an IPv4 address, or an
-IPv6 address's /64, since whoever has one address in a /64 has them all.
+sign-in page's "Forgot your password? Reset it" and a profile's "Forgot your password?" open
+`https://<Ember's address>/passwords/new`, where they give their email address, and Ember emails
+them an 8-digit code with no links, marked `Auto-Submitted: auto-generated` with a unique
+`X-Entity-Ref-ID` so mail clients do not thread codes together. Addresses match the exact stored
+casing first, or case-insensitively when only one account shares that address. The code works for
+15 minutes from when the email provider accepts it, 5 tries, and only until a newer one is sent, or
+the account's email, password, or status changes; with it they choose a new password, which signs
+them in and ends their other sessions. Someone whose account has no password because it signs in
+with Memberful or single sign-on receives a link-free notice naming that provider instead. The page
+says the same whether or not the address has an account. Whenever a password changes—by reset code,
+the recovery script for an active account, or a profile edit—Ember emails a link-free confirmation
+to the account's address (and the previous address if the email changed at the same time). Ember
+emails an address at most 3 reset or sign-in codes/links an hour, counting Email domain's links,
+and until Ember has Turnstile's keys, each network can ask for 10 codes an hour. Each try of a code
+counts against sign-in's limit, 10 tries from a network in 3 minutes. A network is an IPv4 address,
+or an IPv6 address's /64, since whoever has one address in a /64 has them all.
 
 Otherwise, someone who can't sign in gets a new password from `apps/worker/scripts/reset-password.ts`.
 The Worker takes recovery requests only while its `EMBER_RECOVERY_TOKEN` secret is set, and the
@@ -1864,10 +1922,11 @@ pnpm exec wrangler secret delete EMBER_RECOVERY_TOKEN
 
 The script asks for the new password twice without showing it, or reads one line from stdin. All
 the person's sessions end, with the sign-in links they showed, and their open tabs go to sign in.
-Their browsers get no pushes until they sign in again. Their role and status stay as they
-were, so someone deactivated or banned still can't sign in. Whoever has the token can take over any
-account, so delete the secret once you're done; without it, the endpoint answers 404, as any
-address the API doesn't have does.
+Their browsers get no pushes until they sign in again. If the account is active and Ember can send
+email, it emails them that their password was changed. Their role and status stay as they were, so
+someone deactivated or banned still can't sign in. Whoever has the token can take over any account,
+so delete the secret once you're done; without it, the endpoint answers 404, as any address the API
+doesn't have does.
 
 ### Security notes
 
@@ -1892,9 +1951,14 @@ What a self-hoster should know, beyond keeping the setup password and link to th
   session that showed it, or Disconnect Memberful there, ends every link that session had shown until
   then, those an administrator showed of other people included, and the ones it shows from then on
   work. Its id travels in the address's fragment, which no log sees.
-- A file's address is signed and never expires: whoever has it can open the file until its message
-  is deleted, as with Active Storage's links. A bot is given the addresses of the files in its rooms,
-  with the messages its webhook is sent and those the bot API answers, so it can read them.
+- A file and its preview open only for someone signed in who's in the file's room, as Slack's do:
+  anyone else is sent to sign in, or finds nothing there, and a link taken elsewhere opens for nobody
+  else. A browser keeps a copy for up to an hour, for its own session alone, so someone taken out of a
+  room can still see a file their browser kept until then. Addresses from before Ember 0.8, of the
+  form `/files/<key>/<signature>/<name>`, open nothing. A bot, which has no session, is given its rooms'
+  files at addresses of their own, with the messages its webhook is sent and those the bot API
+  answers, each with a key that opens that file alone, for as long as the bot's key, or its webhook's
+  in the room, would open the room, so an address the bot passes on gives nobody its key.
 - On the first upgrade to versioned bot keys, existing direct bot API keys are replaced, including
   for bots whose webhook has been removed. Copy each replacement from **Admin → Chat bots** into any
   integration that uses the direct key. Current room-scoped webhook callbacks keep working. Changing
@@ -1909,8 +1973,8 @@ What a self-hoster should know, beyond keeping the setup password and link to th
   card there, and the bot is told who clicked, so a bot that should act only for some people has to
   check that itself. The room sends the button as the bot posted it, never what a browser says of it.
 - Workers Logs record each request's address, which for Campfire's bot API and the Slack-compatible
-  webhooks holds the bot's key and for the join link its code; Reset key and Regenerate join link are
-  the remedies if a log is shared, and
+  webhooks holds the bot's key, for a bot's file the file's key for it, and for the join link its code;
+  Reset key and Regenerate join link are the remedies if a log is shared, and
   `"logs": { "invocation_logs": false }` under `observability` in `wrangler.jsonc` drops the
   per-request record.
 - A new password takes at least 8 characters, at setup, on joining, in a profile or in a reset,
@@ -1949,7 +2013,10 @@ What a self-hoster should know, beyond keeping the setup password and link to th
   joins, unless they join with an invitation or Email domain, so someone could join with another
   person's address, whose owner could then reset its password. A code is kept only as its digest,
   and at 3 codes an hour and 5 tries each, guessing one would take centuries. The page answers before
-  Ember emails anything, so neither what it says nor how soon tells who has an account.
+  Ember emails anything, so neither what it says nor how soon tells who has an account. Whenever a
+  password changes—by reset, recovery script for an active account, or profile edit—Ember emails a
+  link-free notice to the account's address (and the old address if the email changed at the same
+  time).
 - Email domain lets in whoever can read mail at its domains, so list only domains whose addresses
   your organization hands out: Membership warns of ones anyone can have an address at, such as
   gmail.com. Its page answers the same whether or not an address has an account, emailing someone
@@ -1972,6 +2039,8 @@ What a self-hoster should know, beyond keeping the setup password and link to th
 - While [Outside AI](#outside-ai) is on, an AI app someone connects sees the open rooms they're in,
   and their direct messages and private rooms only if they tick those, and writes as them if they
   let it send, until they disconnect it on their profile, and whoever runs that app can read it too.
+  Ember opens the links it sends, to preview them, only at the sites an administrator lists, as one it
+  was misled into writing could carry what it read there.
   The page that asks them names the site their browser goes back to, since anyone can register an app
   under any name.
 - `/api/health` tells strangers only whether Ember is up; administrators and whoever sends the
@@ -1998,9 +2067,10 @@ pages had them in October 2026:
 - **Workers Paid** costs $5 a month for the whole Cloudflare account, not per person. Its allowances
   are monthly and far larger, such as 50 million rows written a month, and use past them is billed at
   Cloudflare's rates.
-- **Files** go to R2, which stores 10 GB a month free, then charges $0.015 per GB a month, and never
-  charges for downloads. Cloudflare Images makes the previews of 5,000 pictures a month free, where
-  uploaders' browsers sent none, and on its Paid plan charges $0.50 per 1,000 after that, as
+- **Files** go to R2, which stores 10 GB a month free, then charges $0.0185 per GB a month, as its page
+  had it in December 2026, or $0.015 until March 15, 2027 on an account that turned R2 on before 2027,
+  and never charges for downloads. Cloudflare Images makes the previews of 5,000 pictures a month free,
+  where uploaders' browsers sent none, and on its Paid plan charges $0.50 per 1,000 after that, as
   [Files](#files) says.
 - **Email**, if Ember sends it: Resend's free plan sends 3,000 emails a month, at most 100 a day, and
   Cloudflare Email Service includes 3,000 a month on Workers Paid, as [Sending email](#sending-email)

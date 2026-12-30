@@ -4,21 +4,25 @@ import { ALL_HANG_SOUNDS, CAMERAS_OFF, SCREENS_OFF } from "@ember/protocol/hangs
 import { useFlash } from "@/components/flash";
 import { Xmark } from "@/components/icons/iconoir";
 import { MainContent, SkipLink } from "@/components/main-content";
+import { FrameTitleBar } from "@/components/title-bar";
 import { Button } from "@/components/ui/button";
 import { Sheet, SheetClose, SheetContent, SheetDescription, SheetTitle } from "@/components/ui/sheet";
 import { useAccount, useCamerasAllowed, useHangVideo, useScreensAllowed } from "@/hooks/use-account";
 import { useAppBadge } from "@/hooks/use-app-badge";
+import { useReadNotifications } from "@/hooks/use-read-notifications";
 import { BlockingContext, type Blocking } from "@/hooks/use-blocking";
 import { ActivePeople, DirectoryLoaded, PeopleContext, useDirectory, usePauseEnd } from "@/hooks/use-directory";
 import { RoomsContext, useRoomCards } from "@/hooks/use-rooms";
+import { useHost } from "@/hooks/use-host";
 import { useHang } from "@/hooks/use-hang";
 import { useMounted } from "@/hooks/use-mounted";
+import { usePageShown } from "@/hooks/use-page-shown";
 import { useReleaseCheck } from "@/hooks/use-release-check";
 import { ReportingContext, type OpenReport, type ReportTarget } from "@/hooks/use-reporting";
 import { useSidebar } from "@/hooks/use-sidebar";
 import { ThreadFollowBusContext } from "@/hooks/use-thread-follows";
 import { agentsToAsk, canAsk } from "@/lib/agents";
-import { answerHuddleInvitation, ApiError, changeBlock, dismissInvitation, isSignedOut, startDirect } from "@/lib/api";
+import { answerHuddleInvitation, ApiError, changeBlock, dismissInvitation, fetchWorkspaceSettings, isSignedOut, startDirect } from "@/lib/api";
 import { desktopApp } from "@/lib/desktop-app";
 import { invitationsReducer, NO_INVITATIONS } from "@/lib/hang-invitations";
 import { hasHangs } from "@/lib/hang-people";
@@ -33,6 +37,7 @@ import { updateOf } from "@/lib/release-check";
 import { isQuietWelcome, markedUnread } from "@/lib/room-list";
 import { cn } from "@/lib/utils";
 import { afterNavigating, leave, messagePath, navigate, pageMark, roomPath, routeOf, THREADS_PATH, useHash, useRoute, useVisit, type Route } from "@/hooks/use-route";
+import { GetTheApp, useMacAppOffer } from "./get-the-app";
 import { HangsContext, joinsNoHang, NO_HANGS, type Hangs } from "./hang-button";
 import { MovedNotice } from "./moved-notice";
 import { KeyboardShortcutsDialog } from "./keyboard-shortcuts-dialog";
@@ -45,6 +50,7 @@ import { Rail, type RailPage } from "./rail";
 import { RoomView, type RoomViewHandle } from "./room-view";
 import { OpenSearchContext, SearchBox, type SearchBoxOptions } from "./search-box";
 import { SettingsLayout, settingsSectionOf, type SettingsPlace } from "./settings-navigation";
+import { settingsNotifications } from "./settings-notifications";
 import { Sidebar } from "./sidebar";
 import { TopBar } from "./top-bar";
 import { UpdatedNotice } from "./updated-notice";
@@ -260,6 +266,10 @@ interface Props {
   me: Me;
   /** The workspace's name, which titles the rail's logo and heads the sidebar. */
   workspaceName: string;
+  /** Whether Ember is configured to send email (provider + From address), which settings notifications watch. */
+  emailConfigured?: boolean;
+  /** Called whenever email settings are loaded or changed in Community settings. */
+  onEmailConfiguredChanged?: (configured: boolean) => void;
   /**
    * Called with the workspace as the workspace socket last said it is, or as its settings last loaded or
    * saved it, when the socket has said nothing since they were asked for.
@@ -276,7 +286,7 @@ interface Props {
   onSessionChanged: (me: Me | null) => void;
 }
 
-export function Workspace({ me, workspaceName, onAccountChanged, onSignOut, onDeleteAccount, onSessionChanged }: Props) {
+export function Workspace({ me, workspaceName, emailConfigured = true, onEmailConfiguredChanged, onAccountChanged, onSignOut, onDeleteAccount, onSessionChanged }: Props) {
   // How many times the workspace socket has said what the account is. A page's answer from the server
   // shows only if no more has been said since it was asked for, since it may have been read before.
   const accountsHeard = useRef(0);
@@ -312,6 +322,7 @@ export function Workspace({ me, workspaceName, onAccountChanged, onSignOut, onDe
     reportsHeard: heard,
     threadsHeard,
     threadFollows,
+    listsHeard,
   } = useSidebar(me, onSessionChanged, directory, accountHeard, shownRoomGone, changeInvitations);
   const [drawerOpen, setDrawerOpen] = useState(false);
   // New direct message, while it's open, with the link that opened it, which gets focus back, or null
@@ -320,18 +331,27 @@ export function Workspace({ me, workspaceName, onAccountChanged, onSignOut, onDe
   // Activity's filter, which lives as long as the page: other pages keep it on, and loading the page
   // again starts with it off.
   const [unreadOnly, setUnreadOnly] = useState(false);
+  const macAppOffer = useMacAppOffer();
   const closeDrawerButton = useRef<HTMLButtonElement>(null);
   const drawerRail = useRef<HTMLDivElement>(null);
   const roomView = useRef<RoomViewHandle>(null);
   const route = useRoute();
   const hash = useHash();
+  const host = useHost();
   // On a page of community settings, the links to their sections take the conversations' place.
   const section = settingsSectionOf(route, hash);
   const administrator = me.administrator;
   // How many reports are open, which only an administrator's sidebar says, and how many times it has said.
   const openReports = administrator ? (list?.openReports ?? 0) : 0;
   const reportsHeard = administrator ? heard : 0;
-  const settings = useMemo<SettingsPlace | null>(() => section && { section, administrator, openReports, reportsHeard }, [section, administrator, openReports, reportsHeard]);
+  const notifications = useMemo(
+    () => (administrator ? settingsNotifications({ emailConfigured, nativeEmail: host?.nativeEmail !== false }) : undefined),
+    [administrator, emailConfigured, host?.nativeEmail],
+  );
+  const settings = useMemo<SettingsPlace | null>(
+    () => section && { section, administrator, openReports, reportsHeard, notifications },
+    [section, administrator, openReports, reportsHeard, notifications],
+  );
 
   const rooms = list?.rooms ?? null;
   const roomCards = useRoomCards(rooms);
@@ -363,8 +383,51 @@ export function Workspace({ me, workspaceName, onAccountChanged, onSignOut, onDe
   useEffect(() => (listed ? whenIdle(() => void loadRarePages().catch(() => {})) : undefined), [listed]);
   // And for an administrator, whether a newer release of Ember is out, or for a beta the beta after it,
   // which the rail's Admin marks, asked afresh each time Admin opens, and by General's Check for updates.
-  const { check: release, checkAgain: checkForUpdates } = useReleaseCheck(administrator, listed, settings !== null);
+  const inAdmin = settings !== null;
+  const { check: release, checkAgain: checkForUpdates } = useReleaseCheck(administrator, listed, inAdmin);
   const newRelease = (release && updateOf(release)?.release) ?? null;
+
+  // Keep emailConfigured fresh when an administrator enters a Community settings page that doesn't fetch
+  // `/api/account` itself (such as Chat bots or Custom styles), or returns to an open Admin tab after email
+  // may have been changed elsewhere. An answer asked for before workspace settings last said whether it's
+  // set up, as it does once it loads and as its Email tab saves, is older than that, and is let go.
+  const emailSaid = useRef(0);
+  const emailConfiguredSaid = useCallback(
+    (configured: boolean) => {
+      emailSaid.current++;
+      onEmailConfiguredChanged?.(configured);
+    },
+    [onEmailConfiguredChanged],
+  );
+  const pageShown = usePageShown();
+  const [adminView, setAdminView] = useState({
+    open: inAdmin,
+    shown: pageShown,
+    refresh: inAdmin && route.page !== "workspace-settings" ? 1 : 0,
+  });
+  if (adminView.open !== inAdmin || adminView.shown !== pageShown) {
+    const entered = inAdmin && !adminView.open && route.page !== "workspace-settings";
+    const returned = inAdmin && pageShown && !adminView.shown;
+    setAdminView({
+      open: inAdmin,
+      shown: pageShown,
+      refresh: !inAdmin ? 0 : adminView.refresh + (entered || returned ? 1 : 0),
+    });
+  }
+  useEffect(() => {
+    if (!administrator || !inAdmin || adminView.refresh === 0 || !onEmailConfiguredChanged) return;
+    let current = true;
+    const said = emailSaid.current;
+    fetchWorkspaceSettings().then(
+      ({ canAdminister, email }) => {
+        if (current && canAdminister && emailSaid.current === said) onEmailConfiguredChanged(email.provider !== null && email.from !== null);
+      },
+      () => {},
+    );
+    return () => {
+      current = false;
+    };
+  }, [administrator, inAdmin, adminView.refresh, onEmailConfiguredChanged]);
 
   // On a phone, the drawer closes as New direct message opens.
   const openNewDirect = (opener: HTMLElement | null) => {
@@ -834,6 +897,9 @@ export function Workspace({ me, workspaceName, onAccountChanged, onSignOut, onDe
   // The app's badge counts what Activity does, as badge_dot_controller.js counts the sidebar's unread rows,
   // once the server's list has come: the empty one a failed first load leaves knows nothing of what's unread.
   useAppBadge(answered ? activity.unread : null);
+  // And the notifications of the rooms read here or anywhere else go: as the server marks them, since a
+  // hidden tab showing a room hasn't read what comes, and again with each list it sends.
+  useReadNotifications(answered ? (rooms ?? NO_ROOMS).flatMap((r) => (r.unread ? [] : [r.id])) : null, listsHeard);
   // The desktop app shows notifications itself, and a click on one opens its page here, as a push's does in a browser.
   useEffect(() => desktopApp()?.onOpen((path) => navigate(path)), []);
   const rail = (
@@ -918,6 +984,7 @@ export function Workspace({ me, workspaceName, onAccountChanged, onSignOut, onDe
             onSessionChanged={onSessionChanged}
             release={release}
             onCheckForUpdates={checkForUpdates}
+            onEmailConfiguredChanged={emailConfiguredSaid}
           />
         ));
       case "custom-styles":
@@ -1065,6 +1132,7 @@ export function Workspace({ me, workspaceName, onAccountChanged, onSignOut, onDe
               if (ember) leave(() => startDirectWith(ember));
             }}
           />
+          <FrameTitleBar />
           <PageGrid
             className={cn(
               "relative grid min-h-0 flex-1 grid-cols-[calc(var(--spacing-rail)+env(safe-area-inset-left))_var(--spacing-sidebar)_minmax(0,1fr)] grid-rows-[var(--spacing-header)_minmax(0,1fr)] overflow-clip max-md:grid-cols-[minmax(0,1fr)] max-md:grid-rows-[calc(56px+env(safe-area-inset-top))_minmax(0,1fr)]",
@@ -1076,8 +1144,14 @@ export function Workspace({ me, workspaceName, onAccountChanged, onSignOut, onDe
             <div className="contents max-md:hidden [&>*]:row-span-2" onClick={showAllForLink}>
               {rail}
               {!settings && (
-                <aside aria-label="Conversations" data-on-frame className="min-h-0 overflow-hidden border-r">
+                <aside
+                  aria-label="Conversations"
+                  data-on-frame
+                  // The list, which scrolls, fades out as it reaches Get the App, while that's under it.
+                  className="flex min-h-0 flex-col overflow-hidden border-r has-[>section]:[&>:first-child]:[mask-image:linear-gradient(#000_calc(100%-20px),transparent)]"
+                >
                   {sidebar}
+                  <GetTheApp workspaceName={workspaceName} offer={macAppOffer} />
                 </aside>
               )}
             </div>
@@ -1107,7 +1181,8 @@ export function Workspace({ me, workspaceName, onAccountChanged, onSignOut, onDe
             >
               <SheetTitle className="sr-only">{settings ? "Navigation" : "Conversations"}</SheetTitle>
               <SheetDescription className="sr-only">{settings ? "Ember’s pages" : "Rooms and direct messages"}</SheetDescription>
-              <div ref={drawerRail} className="pt-[env(safe-area-inset-top)]">
+              {/* Clear of a notch, and of the desktop app's window buttons, which the drawer opens under. */}
+              <div ref={drawerRail} className="pt-[max(env(safe-area-inset-top),var(--spacing-title-bar))]">
                 {rail}
               </div>
               {/* The drawer leaves at least 16px of the room showing. */}

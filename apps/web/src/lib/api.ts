@@ -147,7 +147,7 @@ import type {
   YourAppSignedOut,
 } from "@ember/protocol/apps";
 import type { MemberfulKeysChange, MemberfulSaved } from "@ember/protocol/memberful";
-import type { OutsideAiSettings, OutsideAnswer, OutsideAnswered, OutsideAsk, OutsideAsked, OutsideScope, YourOutsideAi } from "@ember/protocol/outside";
+import type { OutsideAiSettings, OutsideAnswer, OutsideAnswered, OutsideAsk, OutsideAsked, OutsideScope, PreviewSites, YourOutsideAi } from "@ember/protocol/outside";
 import type { HandledReports, NewReport, Report, ReportHandling, ReportOutcome, Reports } from "@ember/protocol/reports";
 import {
   SSO_CONNECTIONS_PATH,
@@ -330,8 +330,8 @@ export async function askForPasswordResetCode(asked: PasswordResetRequest): Prom
  * sign in themselves, as Memberful's members do while it's members only. A code that doesn't work fails
  * with an ApiError for the `code` field.
  */
-export async function resetPasswordWithCode(reset: PasswordResetWithCode): Promise<Me | null> {
-  return (await request<PasswordResetDone>("/api/password_resets", { method: "PUT", body: JSON.stringify(reset) })).user;
+export async function resetPasswordWithCode(reset: PasswordResetWithCode): Promise<PasswordResetDone> {
+  return request<PasswordResetDone>("/api/password_resets", { method: "PUT", body: JSON.stringify(reset) });
 }
 
 /**
@@ -781,8 +781,10 @@ export async function removeAssistantModel(model: string): Promise<AssistantChan
  * it is then. Fails with a 409 ApiError while Ember AI is off, and a 403 one for anyone but an
  * administrator.
  */
-export async function changeAssistantAvatar(photo: ChosenPhoto): Promise<AssistantChanged["assistant"]> {
-  return (await request<AssistantChanged>("/api/account/assistant/avatar", { method: "PUT", body: photoForm(photo) })).assistant;
+export async function changeAssistantAvatar(photo: ChosenPhoto, invertDark = false): Promise<AssistantChanged["assistant"]> {
+  const form = photoForm(photo);
+  if (invertDark) form.set("invertDark", "true");
+  return (await request<AssistantChanged>("/api/account/assistant/avatar", { method: "PUT", body: form })).assistant;
 }
 
 /** Takes away the avatar @ember was given, bringing back Ember's flame, answering Ember AI as it is then. Fails as `changeAssistantAvatar` does. */
@@ -946,6 +948,11 @@ export function disconnectOutside(id: string): Promise<YourOutsideAi> {
 /** Lets AI apps connect to Ember, or stops them, which ends every connection, answering which. Fails with a 401 ApiError once the session has ended, and a 403 unless you're an administrator. */
 export function changeOutsideAi(on: boolean): Promise<OutsideAiSettings> {
   return request<OutsideAiSettings>("/api/account/outside_ai", { method: "PUT", body: JSON.stringify({ on }) });
+}
+
+/** Has Ember preview the links AI apps send only to `sites`, answering them. Fails as `changeOutsideAi` does. */
+export function changePreviewSites(sites: string[]): Promise<PreviewSites> {
+  return request<PreviewSites>("/api/account/outside_ai/preview_sites", { method: "PUT", body: JSON.stringify({ sites } satisfies PreviewSites) });
 }
 
 /** Changes app `appId`, leaving what `changes` leaves out, answering it as its page then shows it. Fails as `fetchApp` and `connectApp` do. */

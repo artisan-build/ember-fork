@@ -157,10 +157,13 @@ export {
   NEW_DIRECT_PATH,
   pageAfterWelcome,
   PASSWORD_RESET_PATH,
+  PASSWORD_SIGN_IN_WAY,
   PROFILE_PATH,
   PUSH_SUBSCRIPTIONS_PATH,
   SEARCHES_PATH,
+  SIGN_IN_WAY_PARAM,
   signInReturnPathIn,
+  signInWithPasswordPath,
   SIGN_UP_PATH,
   threadPath,
   THREADS_PATH,
@@ -187,6 +190,7 @@ export {
   signOutEndpointOf,
   type NotificationsPause,
   type NotificationsPaused,
+  type PushData,
   type PushSubscriptionKeys,
   type PushSubscriptions,
   type PushSubscriptionSave,
@@ -261,6 +265,11 @@ export interface DirectoryUser extends User {
   status: UserStatus;
   /** Their avatar, `/users/<token>/avatar?v=<version>`, whose address changes whenever they do, and @ember's with each release too. */
   avatarUrl: string;
+  /**
+   * Whether their avatar inverts its colors in dark mode, so a dark monochrome mark on transparent
+   * stays visible on dark backgrounds. Left out when it doesn't.
+   */
+  avatarInvertDark?: true;
   /**
    * Whether they're an AI agent, @ember or one an administrator made, which the Agent badge shows, even
    * once it's deleted, as its answers stay. Left out for anyone else.
@@ -853,6 +862,8 @@ export interface WorkspaceSettings {
   huddles: HangsSettings | null;
   /** Whether AI apps, such as Claude, may connect to Ember, as the AI assistant tab's Outside AI card shows administrators, and false for anyone else. */
   outsideAi: boolean;
+  /** The sites whose links Ember previews in what AI apps send, as kept, whether they may connect or not, for administrators, and none for anyone else. */
+  outsidePreviewSites: string[];
   /**
    * The ID of the Cloudflare account Ember is deployed to, which Set up Ember AI fills in, for
    * administrators once the deploy has given it to the Worker, and null otherwise.
@@ -1262,6 +1273,8 @@ export interface Profile {
   avatar: boolean;
   /** Whether you have a password, which changing your email address or password then asks for (`currentPassword`). */
   password: boolean;
+  /** True while Ember can email password reset codes, so Profile can link to resetting a forgotten current password. */
+  passwordResetCodes?: true;
   /**
    * Whether you need a Memberful membership to sign in while Memberful is members only, as everyone does
    * but administrators and the people they invite, who sign in with a password too.
@@ -1553,6 +1566,8 @@ export interface PasswordResetWithCode {
  */
 export interface PasswordResetDone {
   user: Me | null;
+  /** The account's stored email address when signing in yourself (`user === null`), in case the reset was asked for in another letter case. */
+  emailAddress?: string;
 }
 
 /**
@@ -1589,7 +1604,7 @@ export const PASSWORD_RESET_LIMITED = "Too many tries. Please wait a few minutes
 export const PASSWORD_RESET_DONE = "Your password has been reset.";
 
 /** What the sign-in page says once a new password has been chosen by someone who signs in themselves. */
-export const PASSWORD_RESET_SIGN_IN = "Your password has been reset. Sign in with it.";
+export const PASSWORD_RESET_SIGN_IN = "Your password has been reset. Sign in with your new Ember password.";
 
 /**
  * A member of the Memberful site asking Ember to email them a code to sign in with, as the sign-in page
@@ -1643,7 +1658,15 @@ export interface PasswordSignIn {
    * connect a member's account there first (`MemberfulConnection`), as Sign in with Memberful names it.
    */
   returnTo?: string;
+  /**
+   * Whether to connect the Memberful account this browser just signed in to, whose email address is this
+   * one, as the page says it will while it asks for the password (`MEMBERFUL_SIGN_IN_PROBLEMS.taken`).
+   */
+  connectMemberful?: boolean;
 }
+
+/** How many minutes a browser keeps the Memberful account it just signed in to for a password to connect (`PasswordSignIn.connectMemberful`). */
+export const MEMBERFUL_MATCH_MINUTES = 10;
 
 /** Signing in with a sign-in link (`POST /api/session/transfers`): its id, which the link's address keeps out of every request's. */
 export interface LinkSignIn {
@@ -1806,10 +1829,12 @@ export const MEMBERFUL_SIGN_IN_PROBLEMS = {
   /**
    * Someone here has the Memberful account's email address already, which matches accounts only where a
    * code Ember emailed proved it the member's, and someone other than an administrator proved it theirs
-   * here too, by joining with a link emailed to it. Anyone else connects theirs themselves, as signing in
-   * with that password does while Memberful is members only.
+   * here too, by joining with a link emailed to it or resetting their password with a code emailed to it,
+   * or whoever they are while Memberful is members only.
+   * Their password then connects the two as it signs them in (`PasswordSignIn.connectMemberful`), so it's
+   * asked for once.
    */
-  taken: "Someone here has your Memberful email address already. If that's you, sign in with your password.",
+  taken: "Your Memberful email matches an account here. Enter your Ember password once to connect Memberful to it.",
   /** The Memberful account is connected to someone else here already. */
   claimed: "That Memberful account is connected to someone else here.",
   /** Your account is connected to another account at the Memberful site already. */
@@ -2177,6 +2202,11 @@ export const SCHEDULED_GONE = "That message isn't scheduled any more.";
  * scheduled, leaving no thread to send it in, so its room's composer lists it, where it can be deleted.
  */
 export const THREAD_DELETED = "Its thread's message has been deleted.";
+/**
+ * Why the room holds a message scheduled before a code emailed to its writer's address made the account
+ * theirs alone: someone else may have written it, so it's sent only once its writer says to.
+ */
+export const SCHEDULED_BEFORE_YOURS = "This was scheduled before you proved your email address. Send it or pick a new time if you wrote it, or delete it.";
 
 /** Whether a message shows in its room's timeline: every message but a reply that was sent only to its thread. */
 export const isInRoom = (message: Pick<Message, "parentId" | "alsoSent">) => message.parentId === undefined || message.alsoSent === true;
@@ -3477,11 +3507,11 @@ const PROFILE_FIELDS = {
 
 /**
  * Parses an untrusted change to your profile. Returns why it's refused instead. Each field is saved as
- * typed, even a blank name, but a username, which is kept as `usernameOf` keeps one, and refused unless
- * it's blank or can be one, and a website, which is kept as `websiteOf` keeps one, and refused unless it's
- * blank or can be one. The server keeps the form's limits too: a new password from the 8 characters
- * first run takes, to the 72 sign-in can take, a 200-character bio and a 200-character website, as
- * typed and as kept.
+ * typed, even a blank name, except a username (kept as `usernameOf` keeps one, and refused unless blank
+ * or valid), an email address (refused unless blank or a deliverable address as `isEmailAddress` has
+ * them), and a website (kept as `websiteOf` keeps one, and refused unless blank or valid). The server
+ * keeps the form's limits too: a new password from the 8 characters first run takes, to the 72 sign-in
+ * can take, a 200-character bio and a 200-character website, as typed and as kept.
  */
 export function parseProfileChanges(data: unknown): ProfileChanges | string {
   if (!isJsonObject(data)) return "Expected a JSON object";
@@ -3497,7 +3527,10 @@ export function parseProfileChanges(data: unknown): ProfileChanges | string {
     changes.username = usernameOf(changes.username);
     if (changes.username !== "" && !isUsername(changes.username)) return USERNAME_REFUSED;
   }
-  if (changes.emailAddress !== undefined && changes.emailAddress.length > MAX_EMAIL_ADDRESS_LENGTH) return EMAIL_ADDRESS_TOO_LONG;
+  if (changes.emailAddress !== undefined) {
+    if (changes.emailAddress.length > MAX_EMAIL_ADDRESS_LENGTH) return EMAIL_ADDRESS_TOO_LONG;
+    if (changes.emailAddress !== "" && !isEmailAddress(changes.emailAddress)) return EMAIL_ADDRESS_NEEDED;
+  }
   if (changes.password !== undefined && isPasswordTooLong(changes.password)) return PASSWORD_TOO_LONG;
   // A blank one keeps the password you have.
   if (changes.password && isPasswordTooShort(changes.password)) return PASSWORD_TOO_SHORT;
@@ -3544,20 +3577,21 @@ export function parseAccountDeletion(data: unknown): AccountDeletion | string {
 }
 
 /**
- * Parses an untrusted first run or join. Returns why it's refused instead, when a field is missing or
- * the name or email address is longer than Ember keeps; the password's length is checked apart from
- * this, since each form has its own rules.
+ * Parses an untrusted first run or join. Returns why it's refused instead, when a field is missing,
+ * the name is longer than Ember keeps or reserved, or the email address isn't a deliverable address
+ * (`isEmailAddress`); the password's length is checked apart from this, since each form has its own rules.
  */
 export function parseSignUp(data: unknown): SignUp | string {
   if (typeof data !== "object" || data === null) return "Expected a JSON object";
   const f = data as Record<string, unknown>;
   const name = typeof f.name === "string" ? f.name.trim() : "";
-  // Take the address as typed: the browser checks its shape and trims it.
+  // Take the address as typed: the browser trims it, and `isEmailAddress` checks its shape.
   const emailAddress = typeof f.emailAddress === "string" ? f.emailAddress : "";
   if (!name || !emailAddress || typeof f.password !== "string") return "Name, email address and password are required";
   if (name.length > MAX_USER_NAME_LENGTH) return NAME_TOO_LONG;
   if (isReservedName(name)) return NAME_RESERVED;
   if (emailAddress.length > MAX_EMAIL_ADDRESS_LENGTH) return EMAIL_ADDRESS_TOO_LONG;
+  if (!isEmailAddress(emailAddress)) return EMAIL_ADDRESS_NEEDED;
   return { name, emailAddress, password: f.password };
 }
 

@@ -35,7 +35,7 @@ import { PeopleContext } from "@/hooks/use-directory";
 import { useMounted } from "@/hooks/use-mounted";
 import { newRoomPath, useHash } from "@/hooks/use-route";
 import { useTitle } from "@/hooks/use-title";
-import { changeAccount, changeLogo, changeRole, fetchWorkspaceSettings, isSignedOut, regenerateJoinCode, removeLogo, removePerson } from "@/lib/api";
+import { changeAccount, changeLogo, changePreviewSites, changeRole, fetchWorkspaceSettings, isSignedOut, regenerateJoinCode, removeLogo, removePerson } from "@/lib/api";
 import { HANG_CHAT_TITLE } from "@/lib/hang-chat";
 import { logoVariantsOf } from "@/lib/previews";
 import { apart } from "@/lib/room-list";
@@ -116,6 +116,8 @@ interface Props {
   release: ReleaseCheck | null;
   /** Asks the Worker that afresh, as General's Check for updates does, settling once it's answered, which `release` then says. */
   onCheckForUpdates: () => Promise<void>;
+  /** Called whenever email settings are loaded or updated so settings notifications stay in sync. */
+  onEmailConfiguredChanged?: (configured: boolean) => void;
 }
 
 /**
@@ -165,8 +167,11 @@ export function WorkspaceSettingsPage({
   onSessionChanged,
   release,
   onCheckForUpdates,
+  onEmailConfiguredChanged,
 }: Props) {
   const [settings, setSettings] = useState<WorkspaceSettings | null>(null);
+  // Latest email settings, kept in a ref so even mid-save unmounts compute sendsEmail accurately.
+  const emailNow = useRef<WorkspaceSettings["email"] | null>(null);
   // How many reports are open, as the sidebar last heard, and how many times it has heard, which the Reports list loads again on.
   const openReports = useContext(SettingsLayout)?.openReports ?? 0;
   const reportsHeard = useContext(SettingsLayout)?.reportsHeard ?? 0;
@@ -230,10 +235,12 @@ export function WorkspaceSettingsPage({
     fetchWorkspaceSettings().then(
       (settings) => {
         if (stopped) return;
+        emailNow.current = settings.email;
         setSettings(settings);
         setTypedName(null);
         setTypedTagline(null);
         answered(settings.account);
+        if (settings.canAdminister) onEmailConfiguredChanged?.(sendsEmail(settings.email));
         // Only administrators have the welcome card, and they're always given the code.
         if (settings.joinCode !== null) onJoinCodeChanged(settings.joinCode);
       },
@@ -243,7 +250,7 @@ export function WorkspaceSettingsPage({
       },
     );
     return () => void (stopped = true);
-  }, [administrator, askForAccount, onJoinCodeChanged, onFailed]);
+  }, [administrator, askForAccount, onEmailConfiguredChanged, onJoinCodeChanged, onFailed]);
 
   // Memberful turned on elsewhere, by an administrator who gave Set up Memberful the keys there, which
   // this page hasn't heard of: Memberful's settings are loaded again, rather than the card saying Ember
@@ -382,6 +389,22 @@ export function WorkspaceSettingsPage({
       },
     );
   };
+  /** Saves the sites whose links Ember previews in what AI apps send, flashing a notice once they're saved. */
+  const savePreviewSites = (sites: string[], settled: (saved: boolean) => void) => {
+    changePreviewSites(sites).then(
+      (saved) => {
+        if (!mounted.current) return;
+        setSettings((settings) => settings && { ...settings, outsidePreviewSites: saved.sites });
+        settled(true);
+        flash("notice", CHANGES_SAVED);
+      },
+      (error: unknown) => {
+        if (!mounted.current && !isSignedOut(error)) return;
+        settled(false);
+        onFailed(error);
+      },
+    );
+  };
   /** Saves the words and phrases Blocked words keeps out, flashing a notice once they're saved. */
   const saveBlockedWords = (blockedWords: string[], settled: (saved: boolean) => void) => {
     changeAccount({ blockedWords }).then(
@@ -411,8 +434,16 @@ export function WorkspaceSettingsPage({
     [],
   );
 
-  /** Shows how Ember sends email as the Email tab changes it, which only workspace settings shows. */
-  const showEmail = (change: (email: WorkspaceSettings["email"]) => WorkspaceSettings["email"]) => setSettings((settings) => settings && { ...settings, email: change(settings.email) });
+  /** Shows how Ember sends email as the Email tab changes it, and keeps settings notifications in sync. */
+  const showEmail = (change: (email: WorkspaceSettings["email"]) => WorkspaceSettings["email"]) => {
+    const current = emailNow.current;
+    if (current !== null) {
+      const next = change(current);
+      emailNow.current = next;
+      onEmailConfiguredChanged?.(sendsEmail(next));
+    }
+    setSettings((settings) => settings && { ...settings, email: change(settings.email) });
+  };
   /** Shows the addresses Ember knows reach it as the Custom domain section changes them, which only workspace settings shows. */
   const showAddresses = (change: (addresses: EmberAddresses) => EmberAddresses) => setSettings((settings) => settings && { ...settings, addresses: change(settings.addresses) });
   /** Shows where Ember's Turnstile keys come from as Set up Turnstile, or turning Turnstile off, changes it, which only workspace settings shows. */
@@ -773,7 +804,13 @@ export function WorkspaceSettingsPage({
               />
               {settings.assistant && <AgentList assistant={settings.assistant} onFailed={onFailed} />}
               {settings.assistant && <AppList onFailed={onFailed} />}
-              <OutsideAiSettings on={settings.outsideAi} onChanged={showOutsideAi} onFailed={onFailed} />
+              <OutsideAiSettings
+                on={settings.outsideAi}
+                onChanged={showOutsideAi}
+                previewSites={settings.outsidePreviewSites}
+                savePreviewSites={savePreviewSites}
+                onFailed={onFailed}
+              />
               {settingUpAssistant && (
                 <AssistantSetup
                   assistant={settings.assistant}
