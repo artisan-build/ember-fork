@@ -287,7 +287,7 @@ describe("handleFetchRequest", () => {
     expect(await res.text()).toBe("456789");
   });
 
-  it("propagates stream reader.cancel() to Daemon as http.req.abort", async () => {
+  it.each(["cancels the body", "aborts the request"])("tells the Daemon, and logs no error, when a client that has gone %s", async (left) => {
     const relay = new InMemoryRelay();
     const gateway = new EmberHttpGateway({ relay });
     cleanups.push(() => gateway.close());
@@ -322,14 +322,21 @@ describe("handleFetchRequest", () => {
       });
     });
 
+    const client = new AbortController();
     const res = await handleFetchRequest(
       gateway,
-      new Request("https://chat.example.com/api/events"),
+      new Request("https://chat.example.com/api/events", { signal: client.signal }),
     );
     const reader = res.body!.getReader();
     const first = await reader.read();
     expect(Buffer.from(first.value!).toString("utf8")).toBe("data: open\n\n");
-    await reader.cancel();
+    if (left === "cancels the body") {
+      await reader.cancel();
+    } else {
+      client.abort();
+      // Vercel logs a body that errors as the Function's own error.
+      await expect(reader.read()).resolves.toEqual({ done: true, value: undefined });
+    }
 
     const abortEnv = await abortReceived;
     expect(abortEnv.type).toBe("http.req.abort");
