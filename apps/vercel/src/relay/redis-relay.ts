@@ -174,7 +174,7 @@ function createRedisConnection(url: string, label: string): Redis {
     maxRetriesPerRequest: null,
     enableReadyCheck: true,
     keepAlive: 15_000,
-    // Listeners subscribe again themselves, since a refusal of ioredis's own try ends the process.
+    // `listenOnEachConnection` does it instead.
     autoResubscribe: false,
     retryStrategy(times) {
       return Math.min(2_000, 100 * times);
@@ -187,27 +187,32 @@ function createRedisConnection(url: string, label: string): Redis {
 }
 
 /**
- * Runs `listen` until it works. ioredis waits out a lost connection by itself, but a command that Redis
- * refuses, as Upstash does once a plan's requests are used up, would leave its caller deaf for good.
+ * Runs `listen` on each connection that `sub` makes, until it works. It waits for each to be ready, since
+ * ioredis drops one that subscribes sooner and leaves the next deaf. Nor is subscribing again left to
+ * ioredis: were Redis to refuse, as Upstash does once a plan's requests are used up, that would end the
+ * process.
  */
-async function listenUntilHeard(
+function listenOnEachConnection(
+  sub: Redis,
   label: string,
   signal: AbortSignal,
   listen: () => Promise<void>,
-): Promise<void> {
-  for (let retryMs = LISTEN_RETRY_MIN_MS; !signal.aborted; retryMs = Math.min(LISTEN_RETRY_MAX_MS, retryMs * 2)) {
-    try {
-      await listen();
-      return;
-    } catch (error) {
-      if (signal.aborted) return;
-      console.error(
-        `[ember:redis:${label}] error:`,
-        error instanceof Error ? error.message : String(error),
-      );
-      await new Promise<void>((resolve) => setTimeout(resolve, retryMs).unref());
+): void {
+  sub.on("ready", async () => {
+    for (let retryMs = LISTEN_RETRY_MIN_MS; !signal.aborted; retryMs = Math.min(LISTEN_RETRY_MAX_MS, retryMs * 2)) {
+      try {
+        await listen();
+        return;
+      } catch (error) {
+        if (signal.aborted) return;
+        console.error(
+          `[ember:redis:${label}] error:`,
+          error instanceof Error ? error.message : String(error),
+        );
+        await new Promise<void>((resolve) => setTimeout(resolve, retryMs).unref());
+      }
     }
-  }
+  });
 }
 
 /**
@@ -349,12 +354,12 @@ export class RedisRelay implements EmberRelay {
         });
     });
 
-    let sawReady = false;
-    sub.on("ready", () => {
-      if (sawReady) {
-        void listenUntilHeard("control", signal, async () => void (await sub.subscribe(CONTROL_CHANNEL)));
-      }
-      sawReady = true;
+    let listening = false;
+    listenOnEachConnection(sub, "control", signal, async () => {
+      await sub.subscribe(CONTROL_CHANNEL);
+      if (signal.aborted || listening) return;
+      listening = true;
+      options?.onReady?.();
     });
 
     await new Promise<void>((resolve) => {
@@ -371,13 +376,6 @@ export class RedisRelay implements EmberRelay {
         return;
       }
       signal.addEventListener("abort", cleanup, { once: true });
-
-      void listenUntilHeard("control", signal, async () => {
-        await sub.subscribe(CONTROL_CHANNEL);
-        if (!signal.aborted) {
-          options?.onReady?.();
-        }
-      });
     });
   }
 
@@ -501,15 +499,21 @@ export class RedisRelay implements EmberRelay {
       });
     });
 
-    let sawReady = false;
-    sub.on("ready", () => {
-      if (sawReady) {
-        void listenUntilHeard(streamKey, signal, async () => {
-          await sub.subscribe(channel);
-          drainStream();
-        });
+    listenOnEachConnection(sub, streamKey, signal, async () => {
+      // Find the start BEFORE subscribing so any publish during SUBSCRIBE
+      // is captured by the initial drainStream() with zero race window.
+      const start = initialized ? cursor : await findStartId();
+      if (signal.aborted) return;
+
+      await sub.subscribe(channel);
+      if (signal.aborted) return;
+
+      if (!initialized) {
+        cursor = start;
+        initialized = true;
+        options?.onReady?.();
       }
-      sawReady = true;
+      drainStream();
     });
 
     await new Promise<void>((resolve) => {
@@ -526,20 +530,6 @@ export class RedisRelay implements EmberRelay {
         return;
       }
       signal.addEventListener("abort", cleanup, { once: true });
-
-      void listenUntilHeard(streamKey, signal, async () => {
-        // Anchor the cursor BEFORE subscribing so any publish during SUBSCRIBE
-        // is captured by the initial drainStream() with zero race window.
-        cursor = await findStartId();
-        if (signal.aborted) return;
-
-        await sub.subscribe(channel);
-        if (signal.aborted) return;
-
-        initialized = true;
-        options?.onReady?.();
-        drainStream();
-      });
     });
     return initialized ? cursor : null;
   }

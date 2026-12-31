@@ -91,6 +91,11 @@ class StreamingRedis extends EventEmitter {
 
 let redisClass: typeof RefusingRedis | typeof StreamingRedis = RefusingRedis;
 
+/** Has every client make a connection, its first or, once it has one, another in its place. */
+function connect(): void {
+  for (const client of redisClass.clients) client.emit("ready");
+}
+
 vi.mock("ioredis", () => ({
   get Redis() {
     return redisClass;
@@ -347,7 +352,9 @@ async function hearUntil(relay: EmberRelay, last: string, options?: ConsumeInOpt
     heard.push((msg as { reqId: string }).reqId);
     if (heard.at(-1) === last) listening.abort();
   };
-  await relay.consumeIn(listening.signal, hear, options);
+  const listened = relay.consumeIn(listening.signal, hear, options);
+  connect();
+  await listened;
   return heard;
 }
 
@@ -371,10 +378,12 @@ describe("relay/RedisRelay when Redis refuses it", () => {
     const listening = new AbortController();
     const heard: string[] = [];
     const hear = (msg: RelayInEnvelope | ControlEnvelope) => void heard.push(msg.type);
-    await Promise.all([
+    const ready = Promise.all([
       new Promise<void>((onReady) => void relay.consumeIn(listening.signal, hear, { onReady })),
       new Promise<void>((onReady) => void relay.subscribeControl(listening.signal, hear, { onReady })),
     ]);
+    connect();
+    await ready;
 
     for (const client of RefusingRedis.clients) {
       client.emit("message", "ps:ember:in", '1\t5-0\t{"type":"ws.heartbeat"}');
@@ -394,26 +403,32 @@ describe("relay/RedisRelay when Redis refuses it", () => {
     expect(await hearUntil(relay, "1")).toEqual(["1"]);
   });
 
-  it("listens again once it's back from losing its connections, and catches up", async () => {
+  it("listens on each connection once it's ready, and catches up on what it missed before", async () => {
     const relay = new RedisRelay("redis://redis.test");
     const listening = new AbortController();
-    let heard!: Promise<string[]>;
-    await Promise.all([
-      new Promise<void>((onReady) => (heard = hearUntil(relay, "1", { onReady }))),
-      new Promise<void>((onReady) => void relay.subscribeControl(listening.signal, () => {}, { onReady })),
-    ]);
+    const onReady = vi.fn();
+    const heard: string[] = [];
+    void relay.consumeIn(listening.signal, (msg) => void heard.push((msg as { reqId: string }).reqId), { onReady });
+    void relay.subscribeControl(listening.signal, () => {}, { onReady });
     const { clients, subscribe } = StreamingRedis;
     expect(clients.every((client) => client.options.autoResubscribe === false)).toBe(true);
-    for (const client of clients) client.emit("ready");
     await new Promise(setImmediate);
+    expect(subscribe).not.toHaveBeenCalled();
+    connect();
+    await vi.waitFor(() => expect(onReady).toHaveBeenCalledTimes(2));
 
     await ask(relay, "1");
+    connect();
+    await vi.waitFor(() => expect(heard).toEqual(["1"]));
+
+    await ask(relay, "2");
     subscribe.mockClear().mockRejectedValueOnce(refusal).mockRejectedValueOnce(refusal);
-    for (const client of clients) client.emit("ready");
-    expect(await heard).toEqual(["1"]);
+    connect();
     await vi.waitFor(() =>
       expect(subscribe.mock.calls.flat().sort()).toEqual(["ember:control", "ember:control", "ps:ember:in", "ps:ember:in"]),
     );
+    await vi.waitFor(() => expect(heard).toEqual(["1", "2"]));
+    expect(onReady).toHaveBeenCalledTimes(2);
     listening.abort();
   });
 });
