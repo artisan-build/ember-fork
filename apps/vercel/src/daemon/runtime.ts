@@ -517,7 +517,7 @@ export async function startDaemonProcess(
     const sessionSecret = await resolveOrBootstrapSessionSecret(secrets);
     // Chat matters more than its push notifications, which stay off until the next start without a pair.
     const vapidKeys = await resolveOrBootstrapVapidKeys(secrets).catch((error: unknown) => {
-      if (error instanceof StaleLeaseError) throw error;
+      if (secrets.leaseManager.signal.aborted) throw error;
       console.error(
         "[ember:daemon] push notifications are off:",
         error instanceof Error ? error.message : String(error),

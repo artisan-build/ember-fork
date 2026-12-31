@@ -18,7 +18,7 @@ import { EmberHttpGateway } from "../gateway/http-gateway.ts";
 import { EmberWsGateway, LOCAL_PING_PAYLOAD, LOCAL_PONG_PAYLOAD } from "../gateway/ws-gateway.ts";
 import { InMemoryRelay } from "../relay/redis-relay.ts";
 import { RELAY_CHUNK_BYTES, type RelayInEnvelope, type RelayOutEnvelope } from "../relay/protocol.ts";
-import { LeaseManager } from "../turso/lease.ts";
+import { LeaseManager, acquireLease } from "../turso/lease.ts";
 import { EmberVercelDaemon } from "./host.ts";
 import {
   SESSION_SECRET_BLOB_KEY,
@@ -27,6 +27,7 @@ import {
   resolveOrBootstrapSessionSecret,
   resolveOrBootstrapVapidKeys,
   startDaemonProcess,
+  type StartDaemonProcessOptions,
 } from "./runtime.ts";
 import { WebSocket } from "ws";
 
@@ -100,6 +101,35 @@ function inMemoryBlobBackend(
     uploadPart: unused,
     completeMultipartUpload: unused,
     presignPut: unused,
+  };
+}
+
+/** What starts a Daemon whose Worker does nothing, with its database in `dir`. */
+function idleDaemonOptions(dir: string): StartDaemonProcessOptions {
+  class EmptyDo {}
+  return {
+    workerModule: {
+      default: { fetch: () => new Response("ok") },
+      ChatRoom: EmptyDo as unknown as WorkerModule["ChatRoom"],
+      Workspace: EmptyDo as unknown as WorkerModule["Workspace"],
+      SearchIndex: EmptyDo as unknown as WorkerModule["SearchIndex"],
+      PasswordHasher: EmptyDo as unknown as WorkerModule["PasswordHasher"],
+      Unfurler: EmptyDo as unknown as WorkerModule["Unfurler"],
+      AppConnector: EmptyDo as unknown as WorkerModule["AppConnector"],
+      OutsideAi: EmptyDo as unknown as WorkerModule["OutsideAi"],
+    },
+    migrations: [],
+    searchMigrations: [],
+    healthPort: 0,
+    webDistDir: dir,
+    attachSignalHandlers: false,
+    createDbClient: (cfg) => createClient(cfg),
+    createRelay: () => new InMemoryRelay(),
+    env: {
+      TURSO_DATABASE_URL: pathToFileURL(path.join(dir, "main.db")).href,
+      REDIS_URL: "redis://localhost:6379",
+      SESSION_SECRET: "session-secret-test",
+    },
   };
 }
 
@@ -991,36 +1021,14 @@ describe("EmberVercelDaemon & runtime hardening", () => {
     cleanups.push(() => rmSync(tmpDir, { recursive: true, force: true }));
     const logged = vi.spyOn(console, "error").mockImplementation(() => {});
     cleanups.push(() => logged.mockRestore());
-    class EmptyDo {}
     const running = await startDaemonProcess({
-      workerModule: {
-        default: { fetch: () => new Response("ok") },
-        ChatRoom: EmptyDo as unknown as WorkerModule["ChatRoom"],
-        Workspace: EmptyDo as unknown as WorkerModule["Workspace"],
-        SearchIndex: EmptyDo as unknown as WorkerModule["SearchIndex"],
-        PasswordHasher: EmptyDo as unknown as WorkerModule["PasswordHasher"],
-        Unfurler: EmptyDo as unknown as WorkerModule["Unfurler"],
-        AppConnector: EmptyDo as unknown as WorkerModule["AppConnector"],
-        OutsideAi: EmptyDo as unknown as WorkerModule["OutsideAi"],
-      },
-      migrations: [],
-      searchMigrations: [],
-      healthPort: 0,
-      webDistDir: tmpDir,
-      attachSignalHandlers: false,
-      createDbClient: (cfg) => createClient(cfg),
-      createRelay: () => new InMemoryRelay(),
+      ...idleDaemonOptions(tmpDir),
       createBlobBackend: () => ({
         ...inMemoryBlobBackend(new Map()),
         head: async () => {
           throw new Error("Vercel Blob: this service is unavailable");
         },
       }),
-      env: {
-        TURSO_DATABASE_URL: pathToFileURL(path.join(tmpDir, "main.db")).href,
-        REDIS_URL: "redis://localhost:6379",
-        SESSION_SECRET: "session-secret-test",
-      },
     });
     cleanups.push(() => running.shutdown("test_done").then(() => {}));
 
@@ -1029,6 +1037,31 @@ describe("EmberVercelDaemon & runtime hardening", () => {
       "[ember:daemon] push notifications are off:",
       "Vercel Blob: this service is unavailable",
     );
+  });
+
+  it("doesn't start when it loses its lease as it reads the push notification keys", async () => {
+    const tmpDir = mkdtempSync(path.join(os.tmpdir(), "ember-vercel-push-lease-"));
+    cleanups.push(() => rmSync(tmpDir, { recursive: true, force: true }));
+    const logged = vi.spyOn(console, "error").mockImplementation(() => {});
+    cleanups.push(() => logged.mockRestore());
+    const client = createClient({ url: pathToFileURL(path.join(tmpDir, "main.db")).href });
+    const options = idleDaemonOptions(tmpDir);
+    const starting = startDaemonProcess({
+      ...options,
+      env: { ...options.env, LEASE_RENEW_MS: "20" },
+      createDbClient: () => client,
+      onFatalLeaseLost: () => {},
+      createBlobBackend: () => ({
+        ...inMemoryBlobBackend(new Map()),
+        head: async (_pathname, { abortSignal } = {}) => {
+          await acquireLease(client, "the next Daemon", 30_000, { force: true });
+          await vi.waitFor(() => expect(abortSignal?.aborted).toBe(true));
+          throw new DOMException("This operation was aborted", "AbortError");
+        },
+      }),
+    });
+    await expect(starting).rejects.toThrow("This operation was aborted");
+    expect(logged).not.toHaveBeenCalled();
   });
 });
 
