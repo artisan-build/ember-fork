@@ -53,6 +53,10 @@ class StreamingRedis extends EventEmitter {
   static keys = new Map<string, { value: string; until: number }>();
   static entries: [id: string, fields: string[]][] = [];
   static subscribe = vi.fn(async (_channel: string) => 1);
+  static xread = vi.fn(async (after: string) => {
+    const newer = StreamingRedis.entries.filter(([id]) => compareStreamId(id, after) > 0);
+    return newer.length > 0 ? [["ember:in", newer]] : null;
+  });
 
   static empty(): void {
     this.clients = [];
@@ -81,10 +85,7 @@ class StreamingRedis extends EventEmitter {
     StreamingRedis.entries.push([`${Date.now()}-${seq}`, ["s", String(seq), "p", args[5]!]]);
   };
   xrevrange = async () => StreamingRedis.entries.slice(-1);
-  xread = async (...args: [...unknown[], after: string]) => {
-    const newer = StreamingRedis.entries.filter(([id]) => compareStreamId(id, args.at(-1) as string) > 0);
-    return newer.length > 0 ? [["ember:in", newer]] : null;
-  };
+  xread = (...args: [...unknown[], after: string]) => StreamingRedis.xread(args.at(-1) as string);
   defineCommand(): void {}
   disconnect(): void {}
 }
@@ -341,8 +342,8 @@ describe("relay/InMemoryRelay", () => {
   });
 });
 
-const ask = (relay: EmberRelay, reqId: string, type = "http.req") =>
-  relay.publishIn({ type, reqId, gatewayId: "gw-1" } as RelayInEnvelope);
+const ask = (relay: EmberRelay, reqId: string, type = "http.req", sentAt = Date.now()) =>
+  relay.publishIn({ type, reqId, gatewayId: "gw-1", sentAt } as RelayInEnvelope);
 
 /** Runs a Daemon until it hears `last`, and answers all that it heard. */
 async function hearUntil(relay: EmberRelay, last: string, options?: ConsumeInOptions): Promise<string[]> {
@@ -404,6 +405,12 @@ describe("relay/RedisRelay when Redis refuses it", () => {
     expect(await hearUntil(relay, "1")).toEqual(["1"]);
   });
 
+  it("reads again what it couldn't", async () => {
+    const relay = new RedisRelay("redis://redis.test");
+    StreamingRedis.xread.mockRejectedValueOnce(refusal);
+    expect(await hearUntil(relay, "1", { onReady: () => void ask(relay, "1") })).toEqual(["1"]);
+  });
+
   it("listens on each connection once it's ready, and catches up on what it missed before", async () => {
     const relay = new RedisRelay("redis://redis.test");
     const listening = new AbortController();
@@ -463,6 +470,16 @@ describe.each([
     await ask(relay, "2");
     vi.setSystemTime(Date.now() + 5_000);
     expect(await hearUntil(relay, "2", { leaseGen: 8 })).toEqual(["2"]);
+  });
+
+  it("has a Daemon pass over what reached Redis only after its gateway gave up on it", async () => {
+    const askLate = () => {
+      for (const type of ["http.req", "http.req.start", "ws.open"]) {
+        void ask(relay, "given up on", type, Date.now() - 30_000);
+      }
+      void ask(relay, "late", "http.req", Date.now() - 10_000);
+    };
+    expect(await hearUntil(relay, "late", { leaseGen: 7, onReady: askLate })).toEqual(["late"]);
   });
 
   it("has a Daemon hear all of an upload that's still coming, but nothing else as old", async () => {
