@@ -77,6 +77,8 @@ interface PendingHttpRequest {
   readonly canRetryOnFailover: boolean;
   readonly requestAbort: AbortController;
   retried: boolean;
+  /** When the last of it so far came, which `timeout` counts from. */
+  sentAt: number;
   sentAtLeaseGen: number;
   boundLeaseGen: number | null;
   headersSent: boolean;
@@ -304,6 +306,7 @@ export class EmberHttpGateway {
       pending.requestAbort.abort();
       pending.blobAbort?.abort();
       this.#finishPending(pending);
+      this.#abortOnDaemon(pending, "gateway_shutdown");
       if (!pending.res.destroyed && !pending.res.writableEnded) {
         if (pending.headersSent || pending.res.headersSent) {
           pending.res.destroy();
@@ -362,6 +365,7 @@ export class EmberHttpGateway {
       canRetryOnFailover,
       requestAbort,
       retried: false,
+      sentAt: Date.now(),
       sentAtLeaseGen: this.#highestLeaseGen,
       boundLeaseGen: null,
       headersSent: false,
@@ -517,7 +521,7 @@ export class EmberHttpGateway {
         method: pending.method,
         url: pending.url,
         headers: pending.headers,
-        sentAt: Date.now(),
+        sentAt: pending.sentAt,
       });
       return;
     }
@@ -585,6 +589,7 @@ export class EmberHttpGateway {
         if (failed || pending.aborted || pending.settled) return;
         // The Daemon's time to answer starts from the end of the body, however long that takes to come.
         pending.timeout?.refresh();
+        pending.sentAt = Date.now();
         const chunk = Buffer.isBuffer(rawChunk) ? rawChunk : Buffer.from(rawChunk);
         totalLen += chunk.byteLength;
         if (totalLen > this.#maxBodyBytes) {
@@ -615,7 +620,7 @@ export class EmberHttpGateway {
                 method: pending.method,
                 url: pending.url,
                 headers: pending.headers,
-                sentAt: Date.now(),
+                sentAt: pending.sentAt,
               });
               const combined = buffered.length > 0 ? Buffer.concat([...buffered, chunk]) : chunk;
               buffered.length = 0;
@@ -679,7 +684,7 @@ export class EmberHttpGateway {
         url: pending.url,
         headers,
         ...(body !== null && body.byteLength > 0 ? { bodyB64: body.toString("base64") } : {}),
-        sentAt: Date.now(),
+        sentAt: pending.sentAt,
       });
       return;
     }
@@ -689,6 +694,7 @@ export class EmberHttpGateway {
       reqId: pending.reqId,
       gatewayId: this.gatewayId,
       seq: nextSeq,
+      sentAt: pending.sentAt,
     });
   }
 

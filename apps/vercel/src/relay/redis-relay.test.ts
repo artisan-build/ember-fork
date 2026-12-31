@@ -41,7 +41,6 @@ class RefusingRedis extends EventEmitter {
   }
   subscribe = () => this.#answer(1);
   xrevrange = () => this.#answer([]);
-  time = () => this.#answer(["0", "0"]);
   xread = () => this.#answer(null);
   defineCommand(): void {}
   disconnect(): void {}
@@ -73,7 +72,6 @@ class StreamingRedis extends EventEmitter {
     StreamingRedis.clients.push(this);
   }
   subscribe = (channel: string) => StreamingRedis.subscribe(channel);
-  time = async () => [String(Math.floor(Date.now() / 1_000)), "0"];
   get = async (key: string) => {
     const held = StreamingRedis.keys.get(key);
     return held !== undefined && held.until > Date.now() ? held.value : null;
@@ -345,6 +343,10 @@ describe("relay/InMemoryRelay", () => {
 const ask = (relay: EmberRelay, reqId: string, type = "http.req", sentAt = Date.now()) =>
   relay.publishIn({ type, reqId, gatewayId: "gw-1", sentAt } as RelayInEnvelope);
 
+/** Sends more on something open, which doesn't say when it was sent. */
+const sendOn = (relay: EmberRelay, reqId: string, type: string) =>
+  relay.publishIn({ type, reqId, gatewayId: "gw-1" } as RelayInEnvelope);
+
 /** Runs a Daemon until it hears `last`, and answers all that it heard. */
 async function hearUntil(relay: EmberRelay, last: string, options?: ConsumeInOptions): Promise<string[]> {
   const listening = new AbortController();
@@ -388,7 +390,7 @@ describe("relay/RedisRelay when Redis refuses it", () => {
     await ready;
 
     for (const client of RefusingRedis.clients) {
-      client.emit("message", "ps:ember:in", '1\t5-0\t{"type":"ws.heartbeat"}');
+      client.emit("message", "ps:ember:in", `1\t${Date.now()}-0\t{"type":"ws.heartbeat"}`);
       client.emit("message", "ember:control", '{"type":"host.started"}');
     }
     await vi.waitFor(() => expect(heard.sort()).toEqual(["host.started", "ws.heartbeat"]));
@@ -474,12 +476,35 @@ describe.each([
 
   it("has a Daemon pass over what reached Redis only after its gateway gave up on it", async () => {
     const askLate = () => {
-      for (const type of ["http.req", "http.req.start", "ws.open"]) {
+      for (const type of ["http.req", "http.req.start", "http.req.end", "ws.open"]) {
         void ask(relay, "given up on", type, Date.now() - 30_000);
       }
       void ask(relay, "late", "http.req", Date.now() - 10_000);
+      // The Daemon's own clock may be behind, too.
+      vi.setSystemTime(Date.now() - 15_000);
     };
-    expect(await hearUntil(relay, "late", { leaseGen: 7, onReady: askLate })).toEqual(["late"]);
+    expect(await hearUntil(relay, "late", { leaseGen: 7, onReady: askLate })).toEqual([
+      "http.req.abort given up on",
+      "late",
+    ]);
+  });
+
+  it("has a Daemon that was cut off pass over only what was given up on meanwhile", async () => {
+    const askWhileCutOff = () => {
+      for (const type of ["http.req", "http.req.end", "ws.open"]) void ask(relay, "given up on", type);
+      void ask(relay, "slow", "http.req.start");
+      for (const type of ["http.req.chunk", "ws.frame", "ws.close"]) void sendOn(relay, "open", type);
+      vi.setSystemTime(Date.now() + 30_000);
+      void ask(relay, "2");
+    };
+    expect(await hearUntil(relay, "2", { leaseGen: 7, onReady: askWhileCutOff })).toEqual([
+      "http.req.abort given up on",
+      "http.req.start slow",
+      "http.req.chunk open",
+      "ws.frame open",
+      "ws.close open",
+      "2",
+    ]);
   });
 
   it("has a Daemon hear all of an upload that's still coming, but nothing else as old", async () => {
