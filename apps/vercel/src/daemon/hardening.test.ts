@@ -18,13 +18,16 @@ import { EmberHttpGateway } from "../gateway/http-gateway.ts";
 import { EmberWsGateway, LOCAL_PING_PAYLOAD, LOCAL_PONG_PAYLOAD } from "../gateway/ws-gateway.ts";
 import { InMemoryRelay } from "../relay/redis-relay.ts";
 import { RELAY_CHUNK_BYTES, type RelayInEnvelope, type RelayOutEnvelope } from "../relay/protocol.ts";
-import { LeaseManager } from "../turso/lease.ts";
+import { LeaseManager, acquireLease } from "../turso/lease.ts";
 import { EmberVercelDaemon } from "./host.ts";
 import {
   SESSION_SECRET_BLOB_KEY,
+  VAPID_KEYS_BLOB_KEY,
   collectPassthroughEnvVars,
   resolveOrBootstrapSessionSecret,
+  resolveOrBootstrapVapidKeys,
   startDaemonProcess,
+  type StartDaemonProcessOptions,
 } from "./runtime.ts";
 import { WebSocket } from "ws";
 
@@ -47,6 +50,87 @@ async function findFreePort(): Promise<number> {
   const { port } = server.address() as AddressInfo;
   await new Promise<void>((resolve) => server.close(() => resolve()));
   return port;
+}
+
+/** Private Vercel Blob, kept in `store`, as far as the Daemon's own secrets go. `onPut` hears of each write first. */
+function inMemoryBlobBackend(
+  store: Map<string, Uint8Array>,
+  onPut: (pathname: string) => void = () => {},
+): VercelBlobBackend {
+  const unused = async (): Promise<never> => {
+    throw new Error("unused");
+  };
+  const urlOf = (pathname: string) =>
+    `https://store_test.private.blob.vercel-storage.com/${pathname}`;
+  const pathnameOf = (url: string) => new URL(url).pathname.replace(/^\/+/, "");
+  return {
+    connectOrigins: ["https://*.blob.vercel-storage.com"],
+    async put(pathname, body, opts) {
+      onPut(pathname);
+      if (!opts.allowOverwrite && store.has(pathname)) {
+        throw new Error("Vercel Blob: blob already exists (412 Precondition Failed)");
+      }
+      store.set(pathname, new Uint8Array(body));
+      const contentType = opts.contentType ?? "application/octet-stream";
+      return { url: urlOf(pathname), pathname, contentType };
+    },
+    async head(urlOrPathname) {
+      const pathname = urlOrPathname.startsWith("https://")
+        ? pathnameOf(urlOrPathname)
+        : urlOrPathname;
+      const bytes = store.get(pathname);
+      if (!bytes) return null;
+      return {
+        url: urlOf(pathname),
+        pathname,
+        size: bytes.byteLength,
+        contentType: "text/plain; charset=utf-8",
+        uploadedAt: new Date(),
+      };
+    },
+    async openStream(url) {
+      const bytes = store.get(pathnameOf(url));
+      if (!bytes) throw new Error("Not found");
+      return new Blob([new Uint8Array(bytes)]).stream();
+    },
+    async del() {},
+    async list() {
+      return { blobs: [], hasMore: false };
+    },
+    createMultipartUpload: unused,
+    uploadPart: unused,
+    completeMultipartUpload: unused,
+    presignPut: unused,
+  };
+}
+
+/** What starts a Daemon whose Worker does nothing, with its database in `dir`. */
+function idleDaemonOptions(dir: string): StartDaemonProcessOptions {
+  class EmptyDo {}
+  return {
+    workerModule: {
+      default: { fetch: () => new Response("ok") },
+      ChatRoom: EmptyDo as unknown as WorkerModule["ChatRoom"],
+      Workspace: EmptyDo as unknown as WorkerModule["Workspace"],
+      SearchIndex: EmptyDo as unknown as WorkerModule["SearchIndex"],
+      PasswordHasher: EmptyDo as unknown as WorkerModule["PasswordHasher"],
+      Unfurler: EmptyDo as unknown as WorkerModule["Unfurler"],
+      AppConnector: EmptyDo as unknown as WorkerModule["AppConnector"],
+      OutsideAi: EmptyDo as unknown as WorkerModule["OutsideAi"],
+    },
+    migrations: [],
+    searchMigrations: [],
+    healthPort: 0,
+    webDistDir: dir,
+    attachSignalHandlers: false,
+    createDbClient: (cfg) => createClient(cfg),
+    createRelay: () => new InMemoryRelay(),
+    env: {
+      TURSO_DATABASE_URL: pathToFileURL(path.join(dir, "main.db")).href,
+      REDIS_URL: "redis://localhost:6379",
+      SESSION_SECRET: "session-secret-test",
+    },
+  };
 }
 
 describe("EmberVercelDaemon & runtime hardening", () => {
@@ -137,7 +221,7 @@ describe("EmberVercelDaemon & runtime hardening", () => {
       attachSignalHandlers: false,
       createDbClient: (cfg) => createClient(cfg),
       createRelay: () => new InMemoryRelay(),
-      createBlobBackend: () => ({}) as VercelBlobBackend,
+      createBlobBackend: () => inMemoryBlobBackend(new Map()),
       env: {
         TURSO_DATABASE_URL: dbUrl,
         REDIS_URL: "redis://localhost:6379",
@@ -492,6 +576,7 @@ describe("EmberVercelDaemon & runtime hardening", () => {
           TURSO_DATABASE_URL: dbUrl,
           REDIS_URL: "redis://unused",
           SESSION_SECRET: "secret",
+          VAPID_PRIVATE_KEY: "unused",
           BLOB_STORE_ID: "store_test_123",
           VERCEL_OIDC_TOKEN_FILE: oidcFile,
         },
@@ -731,70 +816,13 @@ describe("EmberVercelDaemon & runtime hardening", () => {
     const store = new Map<string, Uint8Array>();
     let putCalls = 0;
     let simulateAlreadyExistsRace = false;
-
-    const makeBackend = (): VercelBlobBackend => ({
-      connectOrigins: ["https://*.blob.vercel-storage.com"],
-      async put(pathname, body, opts) {
-        putCalls += 1;
-        if (simulateAlreadyExistsRace) {
-          simulateAlreadyExistsRace = false;
-          store.set(pathname, new TextEncoder().encode("a".repeat(64)));
-          throw new Error("Vercel Blob: blob already exists (412 Precondition Failed)");
-        }
-        if (!opts.allowOverwrite && store.has(pathname)) {
-          throw new Error("Vercel Blob: blob already exists (412 Precondition Failed)");
-        }
-        store.set(pathname, new Uint8Array(body));
-        return {
-          url: `https://store_test.private.blob.vercel-storage.com/${pathname}`,
-          pathname,
-          contentType: opts.contentType ?? "application/octet-stream",
-        };
-      },
-      async head(urlOrPathname) {
-        const pathname = urlOrPathname.startsWith("https://")
-          ? new URL(urlOrPathname).pathname.replace(/^\/+/, "")
-          : urlOrPathname;
-        const bytes = store.get(pathname);
-        if (!bytes) return null;
-        return {
-          url: `https://store_test.private.blob.vercel-storage.com/${pathname}`,
-          pathname,
-          size: bytes.byteLength,
-          contentType: "text/plain; charset=utf-8",
-          uploadedAt: new Date(),
-        };
-      },
-      async openStream(url) {
-        const pathname = new URL(url).pathname.replace(/^\/+/, "");
-        const bytes = store.get(pathname);
-        if (!bytes) throw new Error("Not found");
-        return new ReadableStream<Uint8Array>({
-          start(controller) {
-            controller.enqueue(new Uint8Array(bytes));
-            controller.close();
-          },
-        });
-      },
-      async del() {},
-      async list() {
-        return { blobs: [], hasMore: false };
-      },
-      async createMultipartUpload() {
-        throw new Error("unused");
-      },
-      async uploadPart() {
-        throw new Error("unused");
-      },
-      async completeMultipartUpload() {
-        throw new Error("unused");
-      },
-      async presignPut() {
-        throw new Error("unused");
-      },
+    const backend = inMemoryBlobBackend(store, (pathname) => {
+      putCalls += 1;
+      if (simulateAlreadyExistsRace) {
+        simulateAlreadyExistsRace = false;
+        store.set(pathname, new TextEncoder().encode("a".repeat(64)));
+      }
     });
-
-    const backend = makeBackend();
 
     // 1. Explicit SESSION_SECRET wins without touching Blob.
     const explicit = await resolveOrBootstrapSessionSecret({
@@ -831,20 +859,18 @@ describe("EmberVercelDaemon & runtime hardening", () => {
     }
 
     // 4. Clean first boot via startDaemonProcess with KV_URL (no REDIS_URL, no SESSION_SECRET)
-    //    auto-generates a 64-char hex secret, persists it in Private Blob, and reuses it after restart.
+    //    auto-generates a 64-char hex secret and push notification keys, persists them in Private Blob,
+    //    and reuses them after restart. The build's copy vars reach the worker unless `env` gives them.
     store.clear();
     await lease.shutdown();
 
-    const observedSecrets: string[] = [];
+    const observedEnvs: Record<string, unknown>[] = [];
     const seenRedisUrls: string[] = [];
     class EmptyDo {}
     const minimalModule: WorkerModule = {
       default: {
         fetch(_req, env) {
-          const rec = env as Record<string, unknown>;
-          if (typeof rec["SESSION_SECRET"] === "string") {
-            observedSecrets.push(rec["SESSION_SECRET"]);
-          }
+          observedEnvs.push(env as Record<string, unknown>);
           return new Response("ok");
         },
       },
@@ -872,12 +898,14 @@ describe("EmberVercelDaemon & runtime hardening", () => {
           return relay;
         },
         createBlobBackend: () => backend,
+        copyVars: { GITHUB_REPOSITORY: "someone/my-ember", GIT_BRANCH: "main" },
         env: {
           TURSO_DATABASE_URL: dbUrl,
           KV_URL: "rediss://upstash-kv-fallback.upstash.io:6379",
+          GIT_BRANCH: "production",
         },
       });
-      // Send one request through the relay to verify the worker received the bootstrapped secret.
+      // Send one request through the relay to verify the worker received the bootstrapped secrets.
       const outAbort = new AbortController();
       const replyP = new Promise<void>((resolve) => {
         void relay.consumeOut(
@@ -913,10 +941,127 @@ describe("EmberVercelDaemon & runtime hardening", () => {
       "rediss://upstash-kv-fallback.upstash.io:6379",
       "rediss://upstash-kv-fallback.upstash.io:6379",
     ]);
-    expect(observedSecrets).toHaveLength(2);
-    expect(observedSecrets[0]).toMatch(/^[0-9a-f]{64}$/);
-    expect(observedSecrets[1]).toBe(observedSecrets[0]);
-    expect(store.has(SESSION_SECRET_BLOB_KEY)).toBe(true);
+    expect(observedEnvs).toHaveLength(2);
+    const [firstBoot, secondBoot] = observedEnvs;
+    expect(firstBoot?.["SESSION_SECRET"]).toMatch(/^[0-9a-f]{64}$/);
+    for (const name of ["SESSION_SECRET", "VAPID_PUBLIC_KEY", "VAPID_PRIVATE_KEY"]) {
+      expect(firstBoot?.[name]).toEqual(expect.any(String));
+      expect(secondBoot?.[name]).toBe(firstBoot?.[name]);
+    }
+    expect([...store.keys()]).toEqual([SESSION_SECRET_BLOB_KEY, VAPID_KEYS_BLOB_KEY]);
+    expect(firstBoot).toMatchObject({
+      GITHUB_REPOSITORY: "someone/my-ember",
+      GIT_BRANCH: "production",
+    });
+  });
+
+  it("bootstraps a matching pair of push notification keys once, and leaves the deployer's own alone", async () => {
+    const tmpDir = mkdtempSync(path.join(os.tmpdir(), "ember-vercel-vapid-"));
+    cleanups.push(() => rmSync(tmpDir, { recursive: true, force: true }));
+    const client = createClient({ url: pathToFileURL(path.join(tmpDir, "vapid.db")).href });
+    cleanups.push(() => client.close());
+    const leaseManager = new LeaseManager({
+      client,
+      holder: "daemon-vapid-1",
+      ttlMs: 30_000,
+      renewIntervalMs: 60_000,
+    });
+    await leaseManager.start();
+    cleanups.push(() => leaseManager.shutdown());
+
+    const store = new Map<string, Uint8Array>();
+    let beforePut = () => {};
+    const backend = inMemoryBlobBackend(store, () => beforePut());
+    const resolve = (env: NodeJS.ProcessEnv = {}) =>
+      resolveOrBootstrapVapidKeys({ env, backend, client, leaseManager });
+
+    // Even one key is the deployer's word that both are theirs to set, but a blank one isn't.
+    expect(await resolve({ VAPID_PUBLIC_KEY: "theirs", VAPID_PRIVATE_KEY: "theirs" })).toBeNull();
+    expect(await resolve({ VAPID_PRIVATE_KEY: "theirs" })).toBeNull();
+    expect(store.size).toBe(0);
+    const made = await resolve({ VAPID_PUBLIC_KEY: "", VAPID_PRIVATE_KEY: " " });
+    expect(await resolve()).toEqual(made);
+
+    // What the private key signs, the public key that browsers subscribe with verifies.
+    const point = Buffer.from(made!.VAPID_PUBLIC_KEY, "base64url");
+    expect(point).toHaveLength(65);
+    const jwk = {
+      kty: "EC",
+      crv: "P-256",
+      x: point.subarray(1, 33).toString("base64url"),
+      y: point.subarray(33).toString("base64url"),
+    };
+    const key = { name: "ECDSA", namedCurve: "P-256" };
+    const signature = { name: "ECDSA", hash: "SHA-256" };
+    const token = new TextEncoder().encode("a push's token");
+    const signed = await crypto.subtle.sign(
+      signature,
+      await crypto.subtle.importKey("jwk", { ...jwk, d: made!.VAPID_PRIVATE_KEY }, key, false, ["sign"]),
+      token,
+    );
+    const publicKey = await crypto.subtle.importKey("jwk", jwk, key, false, ["verify"]);
+    expect(await crypto.subtle.verify(signature, publicKey, signed, token)).toBe(true);
+
+    // Another Daemon that made its pair first wins, since browsers may have subscribed with it.
+    const theirs = store.get(VAPID_KEYS_BLOB_KEY)!;
+    store.clear();
+    beforePut = () => store.set(VAPID_KEYS_BLOB_KEY, theirs);
+    expect(await resolve()).toEqual(made);
+
+    // A pair that can't be read is never made anew, which would lose every subscription.
+    const listed = JSON.stringify({ ...made, VAPID_PUBLIC_KEY: [made!.VAPID_PUBLIC_KEY] });
+    for (const unreadable of ["", "{}", "null", listed, new TextDecoder().decode(theirs).slice(0, 100)]) {
+      store.set(VAPID_KEYS_BLOB_KEY, new TextEncoder().encode(unreadable));
+      await expect(resolve()).rejects.toThrow(/invalid or truncated; set VAPID_PUBLIC_KEY/);
+    }
+  });
+
+  it("starts without push notifications when their keys can't be read", async () => {
+    const tmpDir = mkdtempSync(path.join(os.tmpdir(), "ember-vercel-push-off-"));
+    cleanups.push(() => rmSync(tmpDir, { recursive: true, force: true }));
+    const logged = vi.spyOn(console, "error").mockImplementation(() => {});
+    cleanups.push(() => logged.mockRestore());
+    const running = await startDaemonProcess({
+      ...idleDaemonOptions(tmpDir),
+      createBlobBackend: () => ({
+        ...inMemoryBlobBackend(new Map()),
+        head: async () => {
+          throw new Error("Vercel Blob: this service is unavailable");
+        },
+      }),
+    });
+    cleanups.push(() => running.shutdown("test_done").then(() => {}));
+
+    expect(running.daemon.isHealthy).toBe(true);
+    expect(logged).toHaveBeenCalledWith(
+      "[ember:daemon] push notifications are off:",
+      "Vercel Blob: this service is unavailable",
+    );
+  });
+
+  it("doesn't start when it loses its lease as it reads the push notification keys", async () => {
+    const tmpDir = mkdtempSync(path.join(os.tmpdir(), "ember-vercel-push-lease-"));
+    cleanups.push(() => rmSync(tmpDir, { recursive: true, force: true }));
+    const logged = vi.spyOn(console, "error").mockImplementation(() => {});
+    cleanups.push(() => logged.mockRestore());
+    const client = createClient({ url: pathToFileURL(path.join(tmpDir, "main.db")).href });
+    const options = idleDaemonOptions(tmpDir);
+    const starting = startDaemonProcess({
+      ...options,
+      env: { ...options.env, LEASE_RENEW_MS: "20" },
+      createDbClient: () => client,
+      onFatalLeaseLost: () => {},
+      createBlobBackend: () => ({
+        ...inMemoryBlobBackend(new Map()),
+        head: async (_pathname, { abortSignal } = {}) => {
+          await acquireLease(client, "the next Daemon", 30_000, { force: true });
+          await vi.waitFor(() => expect(abortSignal?.aborted).toBe(true));
+          throw new DOMException("This operation was aborted", "AbortError");
+        },
+      }),
+    });
+    await expect(starting).rejects.toThrow("This operation was aborted");
+    expect(logged).not.toHaveBeenCalled();
   });
 });
 

@@ -474,10 +474,13 @@ describe("Phase 3 Vercel runtime end-to-end", () => {
       host?: { name: string; huddlesOnboarding: boolean; nativeEmail: boolean };
       account?: { name: string; joinCode?: string };
       rooms?: Array<{ id: string }>;
+      vapidPublicKey: string | null;
     };
     expect(bootstrap.host?.name).toBe("Vercel");
     expect(bootstrap.host?.huddlesOnboarding).toBe(false);
     expect(bootstrap.host?.nativeEmail).toBe(false);
+    // Push notifications are on, with the keys the Daemon made for itself.
+    expect(bootstrap.vapidPublicKey).toHaveLength(87);
 
     const htmlRes = await edgeFetch("/", { headers: { Cookie: aliceCookie } });
     expect(htmlRes.status).toBe(200);
@@ -791,6 +794,10 @@ describe("Phase 3 Vercel runtime end-to-end", () => {
     }
     expect(scheduledDelivered).toBe(true);
     aliceWs2.close();
+
+    // Browsers that subscribed to push notifications on Daemon #1 stay subscribed: its keys are kept.
+    const bootstrapAgain = await edgeFetch("/api/bootstrap", { headers: { Cookie: aliceCookie } });
+    expect(await bootstrapAgain.json()).toMatchObject({ vapidPublicKey: bootstrap.vapidPublicKey });
   }, 30_000);
 });
 

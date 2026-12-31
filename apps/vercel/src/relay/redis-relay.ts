@@ -14,7 +14,11 @@ import {
 } from "./protocol.ts";
 
 const STREAM_MAXLEN = 20_000;
-const GATEWAY_OUT_TTL_SEC = 86_400;
+/**
+ * Longer than a gateway's Function may run, so nobody still waits for what's in a stream this quiet. Each
+ * gateway has one of its own, and a day's worth of them would fill a small Redis plan.
+ */
+const GATEWAY_OUT_TTL_SEC = 900;
 const PUBLISH_DEDUP_TTL_SEC = 300;
 /** Longer than a site should go without a Daemon. The next one skips what's too old by then anyway. */
 const LEFT_OFF_TTL_SEC = 86_400;

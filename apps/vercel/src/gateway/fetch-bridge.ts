@@ -65,7 +65,7 @@ function requestToIncomingMessage(request: Request): IncomingMessage {
   return req;
 }
 
-function plainResponse(text: string, status: number): Response {
+export function plainResponse(text: string, status: number): Response {
   return new Response(text, {
     status,
     headers: {
