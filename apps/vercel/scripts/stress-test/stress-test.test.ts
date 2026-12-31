@@ -23,7 +23,8 @@ import {
   createSolidPng,
   sha256Hex,
 } from "./fixtures.ts";
-import { runSetupAndProvisioning, type SetupConfig } from "./phase-setup.ts";
+import { banFromOwnAddress } from "./phase-features.ts";
+import { runSetupAndProvisioning, type ProvisionedUser, type SetupConfig } from "./phase-setup.ts";
 import { runPool } from "./pool.ts";
 import { CheckRunner, renderMarkdownReport, summarizeLatency, type StressReport } from "./stats.ts";
 import { loadUsersCache } from "./users-cache.ts";
@@ -280,6 +281,26 @@ describe("Vercel stress-test harness unit tests", () => {
     const md = renderMarkdownReport(mockReport);
     expect(md).toContain("Stress Test Scorecard (PASS)");
     expect(md).toContain("https://app.vercel.app");
+  });
+
+  it("lifts a ban on its own address that went through, and skips the check", async () => {
+    // The first try at lifting it comes from the address it blocks.
+    const answers = [200, 429, 200];
+    const asked: string[] = [];
+    const client = {
+      request: async (pathname: string, { method }: RequestOptions) => {
+        asked.push(`${method} ${pathname}`);
+        return new Response(null, { status: answers.shift()! });
+      },
+      signIn: async () => ({ cookie: "new" }),
+    } as unknown as StressEmberClient;
+    const person = { spec: {}, session: { user: { id: "1" }, cookie: "old" } } as ProvisionedUser;
+
+    const runner = new CheckRunner({ verbose: false });
+    await runner.check("Phase 2", "Bans", "Own address", () => banFromOwnAddress(client, {} as Session, person));
+    expect(runner.results).toMatchObject([{ name: "Own address", status: "skip" }]);
+    expect(asked).toEqual(["POST /api/users/1/ban", "DELETE /api/users/1/ban", "DELETE /api/users/1/ban"]);
+    expect(person.session.cookie).toBe("new");
   });
 
   it("starts nothing more once something in a pool fails, and waits for what's under way", async () => {

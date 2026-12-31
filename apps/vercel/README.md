@@ -28,6 +28,6 @@ Redis stores inline and only asks for `EMBER_SETUP_PASSWORD`.
 
 ## Updating
 
-Each production deployment replaces the Daemon, and only one runs at a time. For the two or three
+Each production deployment replaces the Daemon, and only one runs at a time. For the two to four
 seconds between them, tabs lose their connection and get it back by themselves, and whatever else is
 asked of Ember waits for the new one.

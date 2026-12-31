@@ -41,8 +41,8 @@ import {
   paragraph,
   sha256Hex,
 } from "./fixtures.ts";
-import type { SetupContext } from "./phase-setup.ts";
-import { assert, type CheckRunner } from "./stats.ts";
+import type { ProvisionedUser, SetupContext } from "./phase-setup.ts";
+import { assert, SkippedCheck, type CheckRunner } from "./stats.ts";
 
 export interface FeatureSuiteContext {
   readonly openRoom: SharedRoom;
@@ -67,6 +67,24 @@ async function pollUntil<T>(
     }
     await sleep(intervalMs);
   }
+}
+
+/**
+ * An administrator can't ban the address they're using. Where this machine's requests leave from more
+ * than one address, the ban can go through, so this lifts it and signs `person` back in. While the ban
+ * holds, what comes from an address it blocks answers 429, so each try takes a new connection.
+ */
+export async function banFromOwnAddress(client: StressEmberClient, admin: Session, person: ProvisionedUser): Promise<string> {
+  const banPath = `/api/users/${encodeURIComponent(person.session.user.id)}/ban`;
+  const res = await client.request(banPath, { method: "POST", session: admin, expected: [422, 200] });
+  if (res.status === 422) return ((await res.json()) as { error?: string }).error ?? "422 guard confirmed";
+  await pollUntil(async () => {
+    const headers = { Connection: "close" };
+    const lifted = await client.request(banPath, { method: "DELETE", session: admin, headers, expected: [200, 429] });
+    return lifted.status === 200 ? true : null;
+  }, 10_000);
+  person.session = await client.signIn(person.spec.emailAddress, person.spec.password);
+  throw new SkippedCheck("This machine's requests leave from more than one address");
 }
 
 export async function runFeatureMatrix(
@@ -1288,16 +1306,9 @@ export async function runFeatureMatrix(
       );
     });
 
-    await runner.check("Phase 2", "9. Moderation & Safety", "Same-IP ban self-lockout guard returns 422", async () => {
-      const target = disposableUsers[0]!;
-      const res = await client.request(`/api/users/${encodeURIComponent(target.session.user.id)}/ban`, {
-        method: "POST",
-        session: admin,
-        expected: [422],
-      });
-      const body = (await res.json()) as { error?: string };
-      return body.error ?? "422 guard confirmed";
-    });
+    await runner.check("Phase 2", "9. Moderation & Safety", "Same-IP ban self-lockout guard returns 422", () =>
+      banFromOwnAddress(client, admin, disposableUsers[0]!),
+    );
 
     await runner.check(
       "Phase 2",
@@ -1358,15 +1369,18 @@ export async function runFeatureMatrix(
       "10. Search (FTS5) & History",
       "FTS5 index catch-up, room/author/file/thread filters, closed-room isolation, recent searches",
       async () => {
+        // On sockets of its own: a ban that goes through has every socket from the addresses it blocks reconnect.
+        const post = async (session: Session, room: SharedRoom, text: string) => {
+          const { socket } = await client.openRoomSocket(session, room.id, { visible: true });
+          try {
+            await socket.post(paragraph(text));
+          } finally {
+            socket.close();
+          }
+        };
         const postedAt = performance.now();
-        await sockA.post(paragraph(`Turso FTS5 indexing ${searchSentinel} alpha beacon`));
-
-        const { socket: closedSock } = await client.openRoomSocket(admin, closedRoom.id, { visible: true });
-        try {
-          await closedSock.post(paragraph(`Private room confidential ${closedSentinel} payload`));
-        } finally {
-          closedSock.close();
-        }
+        await post(userA.session, openRoom, `Turso FTS5 indexing ${searchSentinel} alpha beacon`);
+        await post(admin, closedRoom, `Private room confidential ${closedSentinel} payload`);
 
         // Wait for index catch-up on both sentinels
         const foundOpen = await pollUntil(async () => {

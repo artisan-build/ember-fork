@@ -124,6 +124,9 @@ export function roundMs(ms: number): number {
   return Math.round(ms * 10) / 10;
 }
 
+/** What a check throws when it can't be made from where the suite runs, which counts it as skipped. */
+export class SkippedCheck extends Error {}
+
 export class CheckRunner {
   readonly #results: CheckResult[] = [];
   readonly #verbose: boolean;
@@ -160,6 +163,10 @@ export class CheckRunner {
       }
       return true;
     } catch (err) {
+      if (err instanceof SkippedCheck) {
+        this.skip(phase, group, name, err.message);
+        return false;
+      }
       const durationMs = roundMs(performance.now() - started);
       let message = err instanceof Error ? err.message : String(err);
       if (err instanceof Error && err.cause && typeof err.cause === "object") {
