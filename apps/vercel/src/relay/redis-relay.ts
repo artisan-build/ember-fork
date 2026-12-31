@@ -16,8 +16,8 @@ import {
 const STREAM_MAXLEN = 20_000;
 const GATEWAY_OUT_TTL_SEC = 86_400;
 const PUBLISH_DEDUP_TTL_SEC = 300;
-/** Outlasts the slowest stop of one Daemon and the slowest start of the next. */
-const LEFT_OFF_TTL_SEC = 600;
+/** Longer than a site should go without a Daemon. The next one skips what's too old by then anyway. */
+const LEFT_OFF_TTL_SEC = 86_400;
 /** A gateway gives up on a request after 25 seconds, so there's no use in answering one much older. */
 const STILL_AWAITED_MS = 20_000;
 const CLOSE_QUIT_TIMEOUT_MS = 2_000;
@@ -174,6 +174,8 @@ function createRedisConnection(url: string, label: string): Redis {
     maxRetriesPerRequest: null,
     enableReadyCheck: true,
     keepAlive: 15_000,
+    // Listeners subscribe again themselves, since a refusal of ioredis's own try ends the process.
+    autoResubscribe: false,
     retryStrategy(times) {
       return Math.min(2_000, 100 * times);
     },
@@ -261,9 +263,14 @@ export class RedisRelay implements EmberRelay {
     options: ConsumeInOptions = {},
   ): Promise<void> {
     const { leaseGen } = options;
+    let start: string | null = null;
     const leftOffAt = await this.#consumeStream<RelayInEnvelope>(
       STREAM_IN,
-      () => this.#findInStart(leaseGen),
+      async () => {
+        // Found once, or what's asked between one try at listening and the next would go unheard.
+        start ??= await this.#findInStart(leaseGen);
+        return this.#skipGivenUp(start);
+      },
       signal,
       onMessage,
       options,
@@ -272,13 +279,19 @@ export class RedisRelay implements EmberRelay {
     await this.#pub.set(leftOffKeyOf(STREAM_IN, leaseGen), leftOffAt, "EX", LEFT_OFF_TTL_SEC);
   }
 
+  /** Where the Daemon before this one left off, or else the end of the stream. */
   async #findInStart(leaseGen: number | undefined): Promise<string> {
     const leftOffAt = leaseGen === undefined ? null : await this.#pub.get(leftOffKeyOf(STREAM_IN, leaseGen - 1));
-    if (leftOffAt === null) return "$";
-    // Redis's own clock, as it's the one that dates the stream.
+    if (leftOffAt !== null) return leftOffAt;
+    const [latest] = await this.#pub.xrevrange(STREAM_IN, "+", "-", "COUNT", 1);
+    return latest?.[0] ?? "0-0";
+  }
+
+  /** Moves a stream ID on past what gateways no longer wait for, by Redis's clock, as that's what dates the stream. */
+  async #skipGivenUp(id: string): Promise<string> {
     const [seconds] = await this.#pub.time();
     const awaitedSince = stillAwaitedSince(Number(seconds) * 1_000);
-    return compareStreamId(leftOffAt, awaitedSince) > 0 ? leftOffAt : awaitedSince;
+    return compareStreamId(id, awaitedSince) > 0 ? id : awaitedSince;
   }
 
   async consumeOut(
@@ -338,9 +351,8 @@ export class RedisRelay implements EmberRelay {
 
     let sawReady = false;
     sub.on("ready", () => {
-      if (signal.aborted) return;
       if (sawReady) {
-        void sub.subscribe(CONTROL_CHANNEL).catch(() => {});
+        void listenUntilHeard("control", signal, async () => void (await sub.subscribe(CONTROL_CHANNEL)));
       }
       sawReady = true;
     });
@@ -491,12 +503,11 @@ export class RedisRelay implements EmberRelay {
 
     let sawReady = false;
     sub.on("ready", () => {
-      if (signal.aborted) return;
       if (sawReady) {
-        void sub
-          .subscribe(channel)
-          .then(() => drainStream())
-          .catch(() => {});
+        void listenUntilHeard(streamKey, signal, async () => {
+          await sub.subscribe(channel);
+          drainStream();
+        });
       }
       sawReady = true;
     });
@@ -516,29 +527,10 @@ export class RedisRelay implements EmberRelay {
       }
       signal.addEventListener("abort", cleanup, { once: true });
 
-      void listenUntilHeard(`init:${streamKey}`, signal, async () => {
+      void listenUntilHeard(streamKey, signal, async () => {
         // Anchor the cursor BEFORE subscribing so any publish during SUBSCRIBE
         // is captured by the initial drainStream() with zero race window.
-        const startId = await findStartId();
-        if (startId !== "$") {
-          cursor = startId;
-        } else {
-          const latest = (await this.#pub.xrevrange(streamKey, "+", "-", "COUNT", 1)) as
-            | [string, string[]][]
-            | null;
-          if (latest && latest.length > 0) {
-            const [id, fields] = latest[0]!;
-            cursor = id;
-            const parsed = parseStreamEntry<T>(fields);
-            if (parsed && parsed.seq > 0) {
-              expectedSeq = parsed.seq + 1;
-            }
-          } else {
-            const currentSeq = Number((await this.#pub.get(seqKeyOf(streamKey))) ?? 0);
-            expectedSeq = currentSeq + 1;
-            cursor = "0-0";
-          }
-        }
+        cursor = await findStartId();
         if (signal.aborted) return;
 
         await sub.subscribe(channel);
