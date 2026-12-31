@@ -809,7 +809,9 @@ export class NodeDurableObjectStorageImpl implements NodeDurableObjectStorage {
   /**
    * Waits to read until the writes under way are done and whatever awaited them has carried on. Reads
    * that wait go on one at a time, each after what the one before it led to, so that two calls already
-   * inside the object can't both read what one of them is about to write.
+   * inside the object can't both read what one of them is about to write. With no write under way, a
+   * read goes on at once even if others wait: behind them, it would let them read before its own call,
+   * which may have read already, has written.
    */
   async #waitToRead(): Promise<void> {
     const previous = this.#readerTail;

@@ -17,7 +17,7 @@ import { createSdkBlobBackend, type VercelBlobBackend } from "../blob/file-store
 import { EmberHttpGateway } from "../gateway/http-gateway.ts";
 import { EmberWsGateway, LOCAL_PING_PAYLOAD, LOCAL_PONG_PAYLOAD } from "../gateway/ws-gateway.ts";
 import { InMemoryRelay } from "../relay/redis-relay.ts";
-import { RELAY_CHUNK_BYTES, type RelayOutEnvelope } from "../relay/protocol.ts";
+import { RELAY_CHUNK_BYTES, type RelayInEnvelope, type RelayOutEnvelope } from "../relay/protocol.ts";
 import { LeaseManager } from "../turso/lease.ts";
 import { EmberVercelDaemon } from "./host.ts";
 import {
@@ -1028,15 +1028,22 @@ describe("EmberVercelDaemon behind its gateways", () => {
 
   const asksToOpen = (relay: InMemoryRelay) => relay.publishedIn.filter((msg) => msg.type === "ws.open").length;
 
-  /** Fails the first message to a gateway that `isIt` picks, as Redis does one it won't take. */
-  function refuseOnce(relay: InMemoryRelay, isIt: (msg: RelayOutEnvelope) => boolean): void {
+  /** Fails the first message either way that `isIt` picks, as Redis does one it won't take. */
+  function refuseOnce(relay: InMemoryRelay, isIt: (msg: RelayInEnvelope | RelayOutEnvelope) => boolean): void {
+    const publishIn = relay.publishIn.bind(relay);
     const publishOut = relay.publishOut.bind(relay);
     let refused = false;
+    const mayRefuse = (msg: RelayInEnvelope | RelayOutEnvelope): void => {
+      if (refused || !isIt(msg)) return;
+      refused = true;
+      throw new Error("ERR refused");
+    };
+    relay.publishIn = async (msg) => {
+      mayRefuse(msg);
+      return await publishIn(msg);
+    };
     relay.publishOut = async (gatewayId, msg) => {
-      if (!refused && isIt(msg)) {
-        refused = true;
-        throw new Error("ERR refused");
-      }
+      mayRefuse(msg);
       return await publishOut(gatewayId, msg);
     };
   }
@@ -1076,10 +1083,51 @@ describe("EmberVercelDaemon behind its gateways", () => {
     const daemon = await startDaemon(relay, intoTheRoom);
     const { ws, closed } = await openSocket(await startGateways(relay));
 
-    refuseOnce(relay, (msg) => msg.type === "ws.frame" && msg.data === "lost");
+    refuseOnce(relay, (msg) => msg.type === "ws.frame" && msg.data === "lost" && "leaseGen" in msg);
     ws.send("lost");
     expect(await closed).toBe(1012);
     expect(daemon.activeSocketCount).toBe(0);
+  });
+
+  it("ends a socket whose frame it can't pass on, and passes on none after it", async () => {
+    const relay = new InMemoryRelay();
+    const daemon = await startDaemon(relay, intoTheRoom);
+    const { ws, closed } = await openSocket(await startGateways(relay));
+
+    refuseOnce(relay, (msg) => msg.type === "ws.frame" && msg.data === "lost");
+    for (const frame of ["before", "lost", "after"]) ws.send(frame);
+    expect(await closed).toBe(1012);
+    await vi.waitFor(() => expect(daemon.activeSocketCount).toBe(0));
+    expect(relay.publishedIn.flatMap((msg) => (msg.type === "ws.frame" ? [msg.data] : []))).toEqual(["before"]);
+  });
+
+  it("opens a socket once the Daemon answers, though Redis never says that it was asked", async () => {
+    const relay = new InMemoryRelay();
+    const publishIn = relay.publishIn.bind(relay);
+    relay.publishIn = async (msg) => {
+      const id = await publishIn(msg);
+      return msg.type === "ws.open" ? await new Promise<never>(() => {}) : id;
+    };
+    await startDaemon(relay, intoTheRoom);
+    const { ws } = await openSocket(await startGateways(relay));
+    expect(ws.readyState).toBe(WebSocket.OPEN);
+  });
+
+  it("opens nothing for a gateway that has closed", async () => {
+    const relay = new InMemoryRelay();
+    const gateway = new EmberWsGateway({ relay, defaultProto: "http" });
+    const daemon = await startDaemon(relay, async (request, env) => {
+      await gateway.close();
+      return await intoTheRoom(request, env);
+    });
+    const server = http.createServer();
+    gateway.attachToServer(server);
+    await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+    cleanups.push(() => new Promise<void>((resolve) => server.close(() => resolve())));
+
+    const ws = new WebSocket(`ws://127.0.0.1:${(server.address() as AddressInfo).port}/api/rooms/room/socket`);
+    await expect(new Promise((_, reject) => ws.once("error", reject))).rejects.toThrow();
+    await vi.waitFor(() => expect(daemon.activeSocketCount).toBe(0));
   });
 
   it("has tabs reconnect when its gateway heard neither the last Daemon go nor this one start", async () => {

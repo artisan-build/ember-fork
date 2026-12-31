@@ -119,6 +119,17 @@ describe("gateway/client-ip", () => {
     expect(isAllowedBlobUrl("https://evil.example.com/files/1", allowed)).toBe(false);
     expect(isAllowedBlobUrl("http://abc.private.blob.vercel-storage.com/files/1", allowed)).toBe(false);
     expect(isAllowedBlobUrl("https://user:pass@vercel.com/files/1", allowed)).toBe(false);
+    expect(isAllowedBlobUrl("https://blob.vercel-storage.com/files/1", allowed)).toBe(false);
+    expect(isAllowedBlobUrl("https://.blob.vercel-storage.com/files/1", allowed)).toBe(false);
+    expect(isAllowedBlobUrl("https://abc.blob.vercel-storage.com.evil.example/files/1", allowed)).toBe(false);
+    expect(isAllowedBlobUrl("https://abc.blob.vercel-storage.com:8443/files/1", allowed)).toBe(false);
+  });
+
+  it("reads the port of a Blob origin wildcard as it does a URL's", () => {
+    const file = "https://abc.blob.vercel-storage.com/files/1";
+    expect(isAllowedBlobUrl(file, ["https://*.blob.vercel-storage.com:443"])).toBe(true);
+    expect(isAllowedBlobUrl(file, ["https://*.blob.vercel-storage.com:8443"])).toBe(false);
+    expect(isAllowedBlobUrl(file.replace(".com", ".com:8443"), ["https://*.blob.vercel-storage.com:8443"])).toBe(true);
   });
 
   it("captures per-request x-vercel-oidc-token for private blob downloads without forwarding it to Redis", async () => {

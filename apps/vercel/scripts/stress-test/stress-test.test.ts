@@ -421,6 +421,18 @@ describe("Vercel stress-test setup", () => {
     expect(users).toHaveLength(6);
   });
 
+  it("keeps everyone it has when it can't tell whether they're still signed in", async () => {
+    await setUp("pending");
+    const kept = savedUsers();
+    const request = deployment.request.bind(deployment);
+    vi.spyOn(deployment, "request").mockImplementation(async (pathname, options) => {
+      if (options?.session?.cookie === kept.at(-1)!.session.cookie) throw new Error("the connection dropped");
+      return request(pathname, options);
+    });
+    await expect(setUp("complete")).rejects.toThrow("still signed in");
+    expect(savedUsers()).toEqual(kept);
+  });
+
   it("asks for no address twice once a session has ended and a smaller run has left it out", async () => {
     await setUp("pending", { userCount: 8 });
     deployment.endSession(savedUsers().at(-1)!.session);

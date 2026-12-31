@@ -23,8 +23,8 @@ const STILL_AWAITED_MS = 20_000;
 /** A gateway's Function may run this long, so no upload takes longer to arrive. */
 const LONGEST_UPLOAD_MS = 300_000;
 const CLOSE_QUIT_TIMEOUT_MS = 2_000;
-const LISTEN_RETRY_MIN_MS = 250;
-const LISTEN_RETRY_MAX_MS = 10_000;
+const REFUSED_RETRY_MIN_MS = 250;
+const REFUSED_RETRY_MAX_MS = 10_000;
 
 /**
  * Resolves the Redis TCP/TLS connection URL from `REDIS_URL`, falling back to
@@ -61,12 +61,22 @@ const idBefore = (now: number, ms: number): string => `${now - ms}-0`;
 type InListener = (msg: RelayInEnvelope, streamId: string) => Promise<void> | void;
 
 /**
+ * Whether what `msg` asks for came so late that its gateway has given up on it. One that loses Redis sends
+ * its last messages again once it's back, however long that takes. By then Redis may have forgotten that it
+ * had them the first time, so a change could be made twice.
+ */
+function cameTooLate(msg: RelayInEnvelope, streamId: string): boolean {
+  return "sentAt" in msg && compareStreamId(streamId, `${msg.sentAt + STILL_AWAITED_MS}-0`) > 0;
+}
+
+/**
  * Has `onMessage` hear only what a Daemon that starts at `now` can still answer. Of what was sent too long
  * ago, that's uploads, as the rest of one may still be coming, but none whose end is as old.
  */
 function hearAwaited(now: number, onMessage: InListener): InListener {
   const awaitedSince = idBefore(now, STILL_AWAITED_MS);
   return (msg, streamId) => {
+    if (cameTooLate(msg, streamId)) return;
     if (compareStreamId(streamId, awaitedSince) > 0) return onMessage(msg, streamId);
     if (msg.type === "http.req.end") {
       return onMessage({ type: "http.req.abort", reqId: msg.reqId, gatewayId: msg.gatewayId }, streamId);
@@ -205,11 +215,31 @@ function createRedisConnection(url: string, label: string): Redis {
   return client;
 }
 
+/** Runs `ask` until Redis no longer refuses it, as Upstash does once a plan's requests are used up. */
+async function untilAnswered<T>(
+  label: string,
+  signal: AbortSignal,
+  ask: () => Promise<T>,
+): Promise<T | undefined> {
+  for (let retryMs = REFUSED_RETRY_MIN_MS; !signal.aborted; retryMs = Math.min(REFUSED_RETRY_MAX_MS, retryMs * 2)) {
+    try {
+      return await ask();
+    } catch (error) {
+      if (signal.aborted) return undefined;
+      console.error(
+        `[ember:redis:${label}] error:`,
+        error instanceof Error ? error.message : String(error),
+      );
+      await new Promise<void>((resolve) => setTimeout(resolve, retryMs).unref());
+    }
+  }
+  return undefined;
+}
+
 /**
  * Runs `listen` on each connection that `sub` makes, until it works. It waits for each to be ready, since
  * ioredis drops one that subscribes sooner and leaves the next deaf. Nor is subscribing again left to
- * ioredis: were Redis to refuse, as Upstash does once a plan's requests are used up, that would end the
- * process.
+ * ioredis: were Redis to refuse, that would end the process.
  */
 function listenOnEachConnection(
   sub: Redis,
@@ -217,21 +247,7 @@ function listenOnEachConnection(
   signal: AbortSignal,
   listen: () => Promise<void>,
 ): void {
-  sub.on("ready", async () => {
-    for (let retryMs = LISTEN_RETRY_MIN_MS; !signal.aborted; retryMs = Math.min(LISTEN_RETRY_MAX_MS, retryMs * 2)) {
-      try {
-        await listen();
-        return;
-      } catch (error) {
-        if (signal.aborted) return;
-        console.error(
-          `[ember:redis:${label}] error:`,
-          error instanceof Error ? error.message : String(error),
-        );
-        await new Promise<void>((resolve) => setTimeout(resolve, retryMs).unref());
-      }
-    }
-  });
+  sub.on("ready", () => void untilAnswered(label, signal, listen));
 }
 
 /**
@@ -443,9 +459,9 @@ export class RedisRelay implements EmberRelay {
           do {
             drainAgain = false;
             while (!signal.aborted) {
-              const reply = (await this.#pub.xread("COUNT", 128, "STREAMS", streamKey, cursor)) as
-                | [string, [string, string[]][]][]
-                | null;
+              const reply = (await untilAnswered(streamKey, signal, () =>
+                this.#pub.xread("COUNT", 128, "STREAMS", streamKey, cursor),
+              )) as [string, [string, string[]][]][] | null | undefined;
               if (!reply || reply.length === 0) break;
               let readCount = 0;
               for (const [, entries] of reply) {
