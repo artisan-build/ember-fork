@@ -18,8 +18,10 @@ const GATEWAY_OUT_TTL_SEC = 86_400;
 const PUBLISH_DEDUP_TTL_SEC = 300;
 /** Longer than a site should go without a Daemon. The next one skips what's too old by then anyway. */
 const LEFT_OFF_TTL_SEC = 86_400;
-/** A gateway gives up on a request after 25 seconds, so there's no use in answering one much older. */
+/** A gateway gives up on a request 25 seconds after sending the last of it, and a Daemon needs time to answer. */
 const STILL_AWAITED_MS = 20_000;
+/** A gateway's Function may run this long, so no upload takes longer to arrive. */
+const LONGEST_UPLOAD_MS = 300_000;
 const CLOSE_QUIT_TIMEOUT_MS = 2_000;
 const LISTEN_RETRY_MIN_MS = 250;
 const LISTEN_RETRY_MAX_MS = 10_000;
@@ -53,8 +55,25 @@ export function compareStreamId(a: string, b: string): number {
   return aSeq < bSeq ? -1 : 1;
 }
 
-/** The stream ID after which come the requests that a gateway still waits for at `now`. */
-const stillAwaitedSince = (now: number): string => `${now - STILL_AWAITED_MS}-0`;
+/** The stream ID of the moment `ms` before `now`. */
+const idBefore = (now: number, ms: number): string => `${now - ms}-0`;
+
+type InListener = (msg: RelayInEnvelope, streamId: string) => Promise<void> | void;
+
+/**
+ * Has `onMessage` hear only what a Daemon that starts at `now` can still answer. Of what was sent too long
+ * ago, that's uploads, as the rest of one may still be coming, but none whose end is as old.
+ */
+function hearAwaited(now: number, onMessage: InListener): InListener {
+  const awaitedSince = idBefore(now, STILL_AWAITED_MS);
+  return (msg, streamId) => {
+    if (compareStreamId(streamId, awaitedSince) > 0) return onMessage(msg, streamId);
+    if (msg.type === "http.req.end") {
+      return onMessage({ type: "http.req.abort", reqId: msg.reqId, gatewayId: msg.gatewayId }, streamId);
+    }
+    if (msg.type.startsWith("http.req.")) return onMessage(msg, streamId);
+  };
+}
 
 /**
  * Atomically appends to the durable Redis Stream with a monotonic sequence number AND
@@ -98,7 +117,7 @@ export interface EmberRelay {
   /** Resolves after `signal` aborts, once the Daemon of the next `leaseGen` can read on from there. */
   consumeIn(
     signal: AbortSignal,
-    onMessage: (msg: RelayInEnvelope, streamId: string) => Promise<void> | void,
+    onMessage: InListener,
     options?: ConsumeInOptions,
   ): Promise<void>;
   consumeOut(
@@ -264,20 +283,25 @@ export class RedisRelay implements EmberRelay {
 
   async consumeIn(
     signal: AbortSignal,
-    onMessage: (msg: RelayInEnvelope, streamId: string) => Promise<void> | void,
+    onMessage: InListener,
     options: ConsumeInOptions = {},
   ): Promise<void> {
     const { leaseGen } = options;
     let start: string | null = null;
+    let hear = onMessage;
     const leftOffAt = await this.#consumeStream<RelayInEnvelope>(
       STREAM_IN,
       async () => {
         // Found once, or what's asked between one try at listening and the next would go unheard.
         start ??= await this.#findInStart(leaseGen);
-        return this.#skipGivenUp(start);
+        // By Redis's clock, as that's what dates the stream.
+        const now = Number((await this.#pub.time())[0]) * 1_000;
+        hear = hearAwaited(now, onMessage);
+        const oldest = idBefore(now, LONGEST_UPLOAD_MS);
+        return compareStreamId(start, oldest) > 0 ? start : oldest;
       },
       signal,
-      onMessage,
+      (msg, streamId) => hear(msg, streamId),
       options,
     );
     if (leaseGen === undefined || leftOffAt === null) return;
@@ -290,13 +314,6 @@ export class RedisRelay implements EmberRelay {
     if (leftOffAt !== null) return leftOffAt;
     const [latest] = await this.#pub.xrevrange(STREAM_IN, "+", "-", "COUNT", 1);
     return latest?.[0] ?? "0-0";
-  }
-
-  /** Moves a stream ID on past what gateways no longer wait for, by Redis's clock, as that's what dates the stream. */
-  async #skipGivenUp(id: string): Promise<string> {
-    const [seconds] = await this.#pub.time();
-    const awaitedSince = stillAwaitedSince(Number(seconds) * 1_000);
-    return compareStreamId(id, awaitedSince) > 0 ? id : awaitedSince;
   }
 
   async consumeOut(
@@ -660,7 +677,7 @@ export class InMemoryRelay implements EmberRelay {
 
   async consumeIn(
     signal: AbortSignal,
-    onMessage: (msg: RelayInEnvelope, streamId: string) => Promise<void> | void,
+    onMessage: InListener,
     options: ConsumeInOptions = {},
   ): Promise<void> {
     const { leaseGen, onReady } = options;
@@ -669,14 +686,14 @@ export class InMemoryRelay implements EmberRelay {
       return;
     }
     const leftOffAt = this.#inLeftOffAt.get((leaseGen ?? 0) - 1) ?? this.#inSeq;
-    const awaitedSince = stillAwaitedSince(Date.now());
-    const unheard = this.#inStream.find(({ seq, id }) => seq > leftOffAt && compareStreamId(id, awaitedSince) > 0);
+    const oldest = idBefore(Date.now(), LONGEST_UPLOAD_MS);
+    const unheard = this.#inStream.find(({ seq, id }) => seq > leftOffAt && compareStreamId(id, oldest) > 0);
     const consumer: StreamConsumer<RelayInEnvelope> = {
       // Tail semantics ("$") unless the last Daemon left off: only receive entries published from now on.
       expectedSeq: unheard?.seq ?? this.#inSeq + 1,
       chain: Promise.resolve(),
       signal,
-      onMessage,
+      onMessage: hearAwaited(Date.now(), onMessage),
     };
     this.#inConsumers.add(consumer);
     onReady?.();

@@ -341,15 +341,16 @@ describe("relay/InMemoryRelay", () => {
   });
 });
 
-const ask = (relay: EmberRelay, reqId: string) =>
-  relay.publishIn({ type: "http.req.abort", reqId, gatewayId: "gw-1" });
+const ask = (relay: EmberRelay, reqId: string, type = "http.req") =>
+  relay.publishIn({ type, reqId, gatewayId: "gw-1" } as RelayInEnvelope);
 
 /** Runs a Daemon until it hears `last`, and answers all that it heard. */
 async function hearUntil(relay: EmberRelay, last: string, options?: ConsumeInOptions): Promise<string[]> {
   const listening = new AbortController();
   const heard: string[] = [];
   const hear = (msg: RelayInEnvelope) => {
-    heard.push((msg as { reqId: string }).reqId);
+    const { type, reqId } = msg as { type: string; reqId: string };
+    heard.push(type === "http.req" ? reqId : `${type} ${reqId}`);
     if (heard.at(-1) === last) listening.abort();
   };
   const listened = relay.consumeIn(listening.signal, hear, options);
@@ -457,10 +458,26 @@ describe.each([
 
   it("has a Daemon that starts long after the last one stopped hear only what's still waited for", async () => {
     await hearUntil(relay, "1", { leaseGen: 7, onReady: () => void ask(relay, "1") });
-    await ask(relay, "given up on");
+    await ask(relay, "given up on", "http.req.start");
     vi.setSystemTime(Date.now() + 3_600_000);
     await ask(relay, "2");
     vi.setSystemTime(Date.now() + 5_000);
     expect(await hearUntil(relay, "2", { leaseGen: 8 })).toEqual(["2"]);
+  });
+
+  it("has a Daemon hear all of an upload that's still coming, but nothing else as old", async () => {
+    await hearUntil(relay, "1", { leaseGen: 7, onReady: () => void ask(relay, "1") });
+    await ask(relay, "given up on");
+    await ask(relay, "slow", "http.req.start");
+    await ask(relay, "given up on", "http.req.start");
+    await ask(relay, "given up on", "http.req.end");
+    vi.setSystemTime(Date.now() + 30_000);
+    await ask(relay, "slow", "http.req.end");
+    expect(await hearUntil(relay, "http.req.end slow", { leaseGen: 8 })).toEqual([
+      "http.req.start slow",
+      "http.req.start given up on",
+      "http.req.abort given up on",
+      "http.req.end slow",
+    ]);
   });
 });
