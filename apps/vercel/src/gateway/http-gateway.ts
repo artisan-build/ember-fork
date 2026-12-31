@@ -393,19 +393,8 @@ export class EmberHttpGateway {
         pending.aborted = true;
         pending.requestAbort.abort();
         pending.blobAbort?.abort();
-        const shouldNotifyDaemon = pending.publishedToRelay;
-        const activeReqId = pending.reqId;
         this.#finishPending(pending);
-        if (shouldNotifyDaemon) {
-          void this.#relay
-            .publishIn({
-              type: "http.req.abort",
-              reqId: activeReqId,
-              gatewayId: this.gatewayId,
-              reason: "client_closed",
-            })
-            .catch(() => {});
-        }
+        this.#abortOnDaemon(pending, "client_closed");
       },
       resolveDone,
     };
@@ -423,6 +412,8 @@ export class EmberHttpGateway {
     } catch (error) {
       if (!pending.settled) {
         this.#finishPending(pending);
+        // The Daemon may have the first of the body already, and would wait for the rest.
+        this.#abortOnDaemon(pending, error instanceof PayloadTooLargeError ? "payload_too_large" : "upload_failed");
         if (error instanceof PayloadTooLargeError) {
           sendGatewayError(res, 413, "Payload Too Large", { Connection: "close" });
         } else if (error instanceof RequestAbortedError) {
@@ -442,21 +433,10 @@ export class EmberHttpGateway {
     }
     pending.timeout = setTimeout(() => {
       if (pending.settled || pending.headersSent) return;
-      const activeReqId = pending.reqId;
-      const shouldAbort = pending.publishedToRelay;
       pending.aborted = true;
       pending.requestAbort.abort();
       this.#finishPending(pending);
-      if (shouldAbort) {
-        void this.#relay
-          .publishIn({
-            type: "http.req.abort",
-            reqId: activeReqId,
-            gatewayId: this.gatewayId,
-            reason: "gateway_timeout",
-          })
-          .catch(() => {});
-      }
+      this.#abortOnDaemon(pending, "gateway_timeout");
       sendGatewayError(pending.res, 503, "Service Unavailable", { "Retry-After": "2" });
     }, this.#requestTimeoutMs);
     pending.timeout.unref?.();
@@ -488,8 +468,6 @@ export class EmberHttpGateway {
     notifyDaemon: boolean,
   ): void {
     if (pending.settled) return;
-    const shouldNotify = notifyDaemon && pending.publishedToRelay;
-    const activeReqId = pending.reqId;
     pending.aborted = true;
     this.#finishPending(pending);
     if (!pending.res.destroyed && !pending.res.writableEnded) {
@@ -499,16 +477,22 @@ export class EmberHttpGateway {
         pending.res.destroy();
       }
     }
-    if (shouldNotify) {
-      void this.#relay
-        .publishIn({
-          type: "http.req.abort",
-          reqId: activeReqId,
-          gatewayId: this.gatewayId,
-          reason,
-        })
-        .catch(() => {});
+    if (notifyDaemon) {
+      this.#abortOnDaemon(pending, reason);
     }
+  }
+
+  /** Has the Daemon drop a request it has been sent, or the first of. */
+  #abortOnDaemon(pending: PendingHttpRequest, reason: string): void {
+    if (!pending.publishedToRelay) return;
+    void this.#relay
+      .publishIn({
+        type: "http.req.abort",
+        reqId: pending.reqId,
+        gatewayId: this.gatewayId,
+        reason,
+      })
+      .catch(() => {});
   }
 
   #abortSupersededRelayStreams(newLeaseGen: number): void {
@@ -613,22 +597,14 @@ export class EmberHttpGateway {
 
       const onData = (rawChunk: Buffer | string) => {
         if (failed || pending.aborted || pending.settled) return;
+        // The Daemon's time to answer starts from the end of the body, however long that takes to come.
+        pending.timeout?.refresh();
         const chunk = Buffer.isBuffer(rawChunk) ? rawChunk : Buffer.from(rawChunk);
         totalLen += chunk.byteLength;
         if (totalLen > this.#maxBodyBytes) {
           oversized = true;
           buffered.length = 0;
           bufferedLen = 0;
-          if (chunked) {
-            void this.#relay
-              .publishIn({
-                type: "http.req.abort",
-                reqId: pending.reqId,
-                gatewayId: this.gatewayId,
-                reason: "payload_too_large",
-              })
-              .catch(() => {});
-          }
           fail(new PayloadTooLargeError());
           drainSilently();
           return;

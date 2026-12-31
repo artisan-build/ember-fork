@@ -485,6 +485,57 @@ describe("gateway/EmberHttpGateway", () => {
     await new Promise((r) => setTimeout(r, 20));
     expect(seenReqs.some((m) => m.type === "http.req.abort")).toBe(true);
   });
+
+  it("waits out a body that comes slowly, but not one that stops coming", async () => {
+    const relay = new InMemoryRelay();
+    const abort = new AbortController();
+    await new Promise<void>((resolve) => {
+      void relay.consumeIn(
+        abort.signal,
+        async (msg) => {
+          if (msg.type !== "http.req") return;
+          await relay.publishOut(msg.gatewayId, {
+            type: "http.res",
+            reqId: msg.reqId,
+            leaseGen: 1,
+            status: 200,
+            headers: [["Content-Type", "text/plain"]],
+            bodyB64: msg.bodyB64 ?? "",
+          });
+        },
+        { onReady: resolve },
+      );
+    });
+    const gw = new EmberHttpGateway({ relay, requestTimeoutMs: 200, defaultProto: "http" });
+    const srv = await startServer((req, res) => void gw.handleRequest(req, res));
+    cleanups.push(async () => {
+      abort.abort();
+      await gw.close();
+      await srv.close();
+      await relay.close();
+    });
+    /** Sends a piece of the body every 100 ms, ends it if `ends`, and answers the response. */
+    const postSlowly = (pieces: string[], ends: boolean) =>
+      new Promise<{ status: number | undefined; body: string }>((resolve, reject) => {
+        const request = http.request({ port: srv.port, method: "POST" }, async (response) => {
+          const chunks: Buffer[] = [];
+          for await (const chunk of response) chunks.push(chunk as Buffer);
+          request.destroy();
+          resolve({ status: response.statusCode, body: Buffer.concat(chunks).toString() });
+        });
+        request.on("error", reject);
+        void (async () => {
+          for (const piece of pieces) {
+            request.write(piece);
+            await new Promise((r) => setTimeout(r, 100));
+          }
+          if (ends) request.end();
+        })();
+      });
+
+    expect(await postSlowly(["a", "b", "c", "d", "e"], true)).toEqual({ status: 200, body: "abcde" });
+    expect((await postSlowly(["a", "b"], false)).status).toBe(503);
+  });
 });
 
 describe("gateway/EmberWsGateway", () => {
@@ -1278,6 +1329,40 @@ describe("gateway/EmberWsGateway", () => {
       ]),
     ).resolves.toBeUndefined();
     expect(gw.pendingCount).toBe(0);
+  });
+
+  it("answers pings, but not without end for a client that reads none of the answers", async () => {
+    const relay = new InMemoryRelay();
+    const abort = new AbortController();
+    void relay.consumeIn(abort.signal, async (msg) => {
+      if (msg.type !== "ws.open") return;
+      await relay.publishOut(msg.gatewayId, { type: "ws.opened", socketId: msg.socketId, leaseGen: 1 });
+    });
+    const gw = new EmberWsGateway({ relay, maxBufferedBytes: 64 * 1024, defaultProto: "http" });
+    const srv = await startServer((_req, res) => res.end());
+    gw.attachToServer(srv.server);
+    cleanups.push(async () => {
+      abort.abort();
+      await gw.close();
+      await srv.close();
+      await relay.close();
+    });
+
+    const ws = new WebSocket(`ws://127.0.0.1:${srv.port}/api/socket`);
+    ws.on("error", () => {});
+    await new Promise<void>((resolve) => ws.once("open", resolve));
+    const pong = new Promise<string>((resolve) => ws.once("pong", (data) => resolve(data.toString())));
+    ws.ping("still there?");
+    expect(await pong).toBe("still there?");
+
+    ws.pause();
+    while (gw.activeSockets > 0) {
+      for (let i = 0; i < 2_000; i += 1) ws.ping("x".repeat(125));
+      await new Promise((resolve) => setImmediate(resolve));
+    }
+    ws.terminate();
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    expect(relay.publishedIn.at(-1)).toMatchObject({ type: "ws.close", reason: "slow_consumer" });
   });
 
   it("bounds client-to-Redis WS publishChain bytes and disconnects flooding senders", async () => {

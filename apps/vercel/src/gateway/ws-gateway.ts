@@ -396,6 +396,8 @@ export class EmberWsGateway {
     this.#wss = new WebSocketServer({
       noServer: true,
       maxPayload: WS_SERVER_MAX_PAYLOAD_BYTES,
+      // `ws` would queue a pong for every ping, however many the client leaves unread.
+      autoPong: false,
     });
     this.#wss.on("headers", (headers: string[], req: IncomingMessage) => {
       const extra = this.#extraUpgradeHeaders.get(req);
@@ -884,6 +886,15 @@ export class EmberWsGateway {
       );
     });
 
+    ws.on("ping", (data: Buffer) => {
+      if (entry.state !== "open") return;
+      if (ws.bufferedAmount + data.byteLength > this.#maxBufferedBytes) {
+        this.#disconnectSlowConsumer(entry);
+        return;
+      }
+      ws.pong(data);
+    });
+
     ws.on("close", (code: number, reasonBuf: Buffer) => {
       const reason = reasonBuf.toString("utf8");
       const shouldNotifyDaemon = !entry.closedByDaemon && !entry.closedByFailover;
@@ -1135,9 +1146,12 @@ export class EmberWsGateway {
       this.#highestLeaseGen = msg.leaseGen;
     }
 
-    const stale = [...this.#sockets.values()].filter(
-      (s) => (s.state === "open" || s.state === "upgrading") && s.leaseGen < msg.leaseGen,
-    );
+    this.#rotateSockets([...this.#sockets.values()].filter((s) => s.leaseGen < msg.leaseGen));
+  }
+
+  /** Closes sockets the Daemon doesn't hold with `1012`, staggered so their tabs don't all reconnect at once. */
+  #rotateSockets(sockets: readonly ManagedSocket[]): void {
+    const stale = sockets.filter((s) => s.state === "open" || s.state === "upgrading");
     if (stale.length === 0) return;
 
     const maxDelay =
@@ -1170,7 +1184,8 @@ export class EmberWsGateway {
       msg.type !== "ws.opened" &&
       msg.type !== "ws.rejected" &&
       msg.type !== "ws.frame" &&
-      msg.type !== "ws.close"
+      msg.type !== "ws.close" &&
+      msg.type !== "ws.unknown"
     ) {
       return;
     }
@@ -1180,6 +1195,13 @@ export class EmberWsGateway {
     }
     if (msg.leaseGen > this.#highestLeaseGen) {
       this.#highestLeaseGen = msg.leaseGen;
+    }
+
+    if (msg.type === "ws.unknown") {
+      this.#rotateSockets(
+        msg.socketIds.flatMap((socketId) => this.#sockets.get(socketId) ?? []),
+      );
+      return;
     }
 
     const entry = this.#sockets.get(msg.socketId);

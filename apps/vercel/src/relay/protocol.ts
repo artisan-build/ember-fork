@@ -175,6 +175,12 @@ export type RelayOutEnvelope =
       readonly code: number;
       readonly reason: string;
       readonly wasClean: boolean;
+    }
+  | {
+      /** Sockets in a gateway's heartbeat that the Daemon doesn't hold: it missed a close or `host.started`. */
+      readonly type: "ws.unknown";
+      readonly leaseGen: number;
+      readonly socketIds: readonly string[];
     };
 
 export type ControlEnvelope = {

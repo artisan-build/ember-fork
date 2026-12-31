@@ -1,5 +1,6 @@
+import { EventEmitter } from "node:events";
 import http from "node:http";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import {
   dedupKeyOf,
   headersToPairs,
@@ -15,11 +16,40 @@ import {
 import {
   InMemoryRelay,
   PUBLISH_STREAM_LUA,
+  RedisRelay,
   compareStreamId,
   parsePubSubFrame,
   parseStreamEntry,
   resolveRedisUrl,
 } from "./redis-relay.ts";
+
+/** An empty Redis whose clients are each refused their first command, as one out of quota refuses all. */
+class RefusingRedis extends EventEmitter {
+  static clients: RefusingRedis[] = [];
+  #refused = false;
+
+  constructor() {
+    super();
+    RefusingRedis.clients.push(this);
+  }
+  async #answer<T>(answer: T): Promise<T> {
+    if (this.#refused) return answer;
+    this.#refused = true;
+    throw new Error("ERR max requests limit exceeded");
+  }
+  subscribe = () => this.#answer(1);
+  xrevrange = () => this.#answer([]);
+  get = () => this.#answer(null);
+  xread = () => this.#answer(null);
+  defineCommand(): void {}
+  disconnect(): void {}
+}
+
+vi.mock("ioredis", () => ({
+  get Redis() {
+    return RefusingRedis;
+  },
+}));
 
 describe("relay/protocol", () => {
   it("preserves multiple Set-Cookie headers across round-trip serialization", () => {
@@ -257,5 +287,28 @@ describe("relay/InMemoryRelay", () => {
       "rediss://fallback.upstash.io:6379",
     );
     expect(() => resolveRedisUrl({})).toThrow(/REDIS_URL \(or KV_URL\)/);
+  });
+});
+
+describe("relay/RedisRelay", () => {
+  it("keeps trying to listen to a Redis that refuses it at first", async () => {
+    const refusals = vi.spyOn(console, "error").mockImplementation(() => {});
+    const relay = new RedisRelay("redis://redis.test");
+    const listening = new AbortController();
+    const heard: string[] = [];
+    const hear = (msg: RelayInEnvelope | ControlEnvelope) => void heard.push(msg.type);
+    await Promise.all([
+      new Promise<void>((onReady) => void relay.consumeIn(listening.signal, hear, { onReady })),
+      new Promise<void>((onReady) => void relay.subscribeControl(listening.signal, hear, { onReady })),
+    ]);
+    expect(refusals).toHaveBeenCalled();
+
+    for (const client of RefusingRedis.clients) {
+      client.emit("message", "ps:ember:in", '1\t5-0\t{"type":"ws.heartbeat"}');
+      client.emit("message", "ember:control", '{"type":"host.started"}');
+    }
+    await vi.waitFor(() => expect(heard.sort()).toEqual(["host.started", "ws.heartbeat"]));
+    listening.abort();
+    refusals.mockRestore();
   });
 });

@@ -16,6 +16,8 @@ const STREAM_MAXLEN = 20_000;
 const GATEWAY_OUT_TTL_SEC = 86_400;
 const PUBLISH_DEDUP_TTL_SEC = 300;
 const CLOSE_QUIT_TIMEOUT_MS = 2_000;
+const LISTEN_RETRY_MIN_MS = 250;
+const LISTEN_RETRY_MAX_MS = 10_000;
 
 /**
  * Resolves the Redis TCP/TLS connection URL from `REDIS_URL`, falling back to
@@ -169,6 +171,30 @@ function createRedisConnection(url: string, label: string): Redis {
 }
 
 /**
+ * Runs `listen` until it works. ioredis waits out a lost connection by itself, but a command that Redis
+ * refuses, as Upstash does once a plan's requests are used up, would leave its caller deaf for good.
+ */
+async function listenUntilHeard(
+  label: string,
+  signal: AbortSignal,
+  listen: () => Promise<void>,
+): Promise<void> {
+  for (let retryMs = LISTEN_RETRY_MIN_MS; !signal.aborted; retryMs = Math.min(LISTEN_RETRY_MAX_MS, retryMs * 2)) {
+    try {
+      await listen();
+      return;
+    } catch (error) {
+      if (signal.aborted) return;
+      console.error(
+        `[ember:redis:${label}] error:`,
+        error instanceof Error ? error.message : String(error),
+      );
+      await new Promise<void>((resolve) => setTimeout(resolve, retryMs).unref());
+    }
+  }
+}
+
+/**
  * Production Upstash Redis Lua hybrid relay: 1-RTT idempotent Lua `INCR + XADD + PUBLISH`,
  * Pub/Sub fast path, monotonic sequence gap detection with on-demand `XREAD` catch-up,
  * and automatic post-reconnect stream drain.
@@ -302,22 +328,12 @@ export class RedisRelay implements EmberRelay {
       }
       signal.addEventListener("abort", cleanup, { once: true });
 
-      void (async () => {
-        try {
-          await sub.subscribe(CONTROL_CHANNEL);
-          if (!signal.aborted) {
-            options?.onReady?.();
-          }
-        } catch (error) {
-          if (!signal.aborted) {
-            console.error(
-              "[ember:redis:control] subscribe error:",
-              error instanceof Error ? error.message : String(error),
-            );
-            options?.onReady?.();
-          }
+      void listenUntilHeard("control", signal, async () => {
+        await sub.subscribe(CONTROL_CHANNEL);
+        if (!signal.aborted) {
+          options?.onReady?.();
         }
-      })();
+      });
     });
   }
 
@@ -466,45 +482,35 @@ export class RedisRelay implements EmberRelay {
       }
       signal.addEventListener("abort", cleanup, { once: true });
 
-      void (async () => {
-        try {
-          // Anchor tail cursor BEFORE subscribing so any publish during SUBSCRIBE
-          // is captured by the initial drainStream() with zero race window.
-          if (startId === "$") {
-            const latest = (await this.#pub.xrevrange(streamKey, "+", "-", "COUNT", 1)) as
-              | [string, string[]][]
-              | null;
-            if (latest && latest.length > 0) {
-              const [id, fields] = latest[0]!;
-              cursor = id;
-              const parsed = parseStreamEntry<T>(fields);
-              if (parsed && parsed.seq > 0) {
-                expectedSeq = parsed.seq + 1;
-              }
-            } else {
-              const currentSeq = Number((await this.#pub.get(seqKeyOf(streamKey))) ?? 0);
-              expectedSeq = currentSeq + 1;
-              cursor = "0-0";
+      void listenUntilHeard(`init:${streamKey}`, signal, async () => {
+        // Anchor tail cursor BEFORE subscribing so any publish during SUBSCRIBE
+        // is captured by the initial drainStream() with zero race window.
+        if (startId === "$") {
+          const latest = (await this.#pub.xrevrange(streamKey, "+", "-", "COUNT", 1)) as
+            | [string, string[]][]
+            | null;
+          if (latest && latest.length > 0) {
+            const [id, fields] = latest[0]!;
+            cursor = id;
+            const parsed = parseStreamEntry<T>(fields);
+            if (parsed && parsed.seq > 0) {
+              expectedSeq = parsed.seq + 1;
             }
-          }
-          if (signal.aborted) return;
-
-          await sub.subscribe(channel);
-          if (signal.aborted) return;
-
-          initialized = true;
-          options?.onReady?.();
-          drainStream();
-        } catch (error) {
-          if (!signal.aborted) {
-            console.error(
-              `[ember:redis:init:${streamKey}] error:`,
-              error instanceof Error ? error.message : String(error),
-            );
-            options?.onReady?.();
+          } else {
+            const currentSeq = Number((await this.#pub.get(seqKeyOf(streamKey))) ?? 0);
+            expectedSeq = currentSeq + 1;
+            cursor = "0-0";
           }
         }
-      })();
+        if (signal.aborted) return;
+
+        await sub.subscribe(channel);
+        if (signal.aborted) return;
+
+        initialized = true;
+        options?.onReady?.();
+        drainStream();
+      });
     });
   }
 

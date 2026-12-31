@@ -37,6 +37,9 @@ export const SESSION_SECRET_BLOB_KEY = `${SYSTEM_BLOB_PREFIX}session-secret`;
 const BOOTSTRAPPED_SESSION_SECRET_RE = /^[0-9a-f]{64}$/;
 const MAX_SESSION_SECRET_BLOB_BYTES = 4_096;
 
+/** How long starting can take before `/health` fails, which has Vercel restart the daemon. */
+const DEFAULT_STARTUP_LIMIT_MS = 10 * 60_000;
+
 /** Ember Worker environment variables forwarded untouched from Daemon process.env. */
 const PASSTHROUGH_ENV_VARS = [
   "EMBER_SETUP_PASSWORD",
@@ -230,6 +233,8 @@ export interface StartDaemonProcessOptions {
   readonly searchMigrations?: readonly D1Migration[];
   readonly env?: NodeJS.ProcessEnv;
   readonly healthPort?: number;
+  /** How long starting can take before `/health` fails (defaults to 10 minutes). */
+  readonly startupLimitMs?: number;
   readonly webDistDir?: string;
   readonly createDbClient?: (config: { url: string; authToken?: string }) => Client;
   readonly createRelay?: (redisUrl: string) => EmberRelay;
@@ -250,7 +255,7 @@ export interface RunningDaemonProcess {
 
 /**
  * Boots the full Ember Vercel Daemon process:
- * 1. Opens `/health` on `127.0.0.1:$PORT` (returning 503 until ready)
+ * 1. Opens `/health` on `127.0.0.1:$PORT` (returning 200 with `ok: false` until ready)
  * 2. Acquires the single-writer Turso lease
  * 3. Runs idempotent Ember main + FTS5 search migrations under the lease fence
  * 4. Preloads durable DO KV/alarm state from Turso
@@ -301,12 +306,17 @@ export async function startDaemonProcess(
   const relay = options.createRelay ? options.createRelay(redisUrl) : new RedisRelay(redisUrl);
 
   let daemonRef: EmberVercelDaemon | null = null;
+  let started = false;
   let shuttingDown = false;
+  const startupDeadline = Date.now() + (options.startupLimitMs ?? DEFAULT_STARTUP_LIMIT_MS);
 
   const healthServer = http.createServer((req, res) => {
     if (req.url === "/health") {
       const healthy = daemonRef?.isHealthy === true;
-      res.writeHead(healthy ? 200 : 503, {
+      // Vercel kills an instance that fails its checks for half a minute, and the last deployment can
+      // hold the lease for as long, or an update's migrations take longer.
+      const starting = !started && Date.now() < startupDeadline;
+      res.writeHead(healthy || starting ? 200 : 503, {
         "Content-Type": "application/json",
         "Cache-Control": "no-store",
       });
@@ -451,6 +461,7 @@ export async function startDaemonProcess(
     daemonRef = daemon;
 
     await daemon.start();
+    started = true;
 
     let shutdownPromise: Promise<{ drainMs: number }> | null = null;
     const shutdown = (reason = "shutdown"): Promise<{ drainMs: number }> => {
