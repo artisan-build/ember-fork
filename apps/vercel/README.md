@@ -6,7 +6,7 @@ Upstash Redis, and Private Vercel Blob.
 
 ## One-click deploy (preview)
 
-[![Deploy with Vercel](https://vercel.com/button)](https://vercel.com/new/clone?repository-url=https%3A%2F%2Fgithub.com%2FNYLLON-SOFTWARE%2Fember%2Ftree%2Fvercel-preview&project-name=ember&repository-name=ember&env=EMBER_SETUP_PASSWORD&envDescription=Make%20up%20a%20setup%20password%20nobody%20would%20guess.%20Ember%20asks%20for%20it%20once%20on%20the%20setup%20page%20so%20only%20you%20can%20claim%20the%20workspace.&stores=%5B%7B%22type%22%3A%22blob%22%2C%22access%22%3A%22private%22%7D%2C%7B%22type%22%3A%22integration%22%2C%22integrationSlug%22%3A%22tursocloud%22%2C%22productSlug%22%3A%22database%22%2C%22protocol%22%3A%22storage%22%2C%22allowConnectExistingProduct%22%3Atrue%7D%2C%7B%22type%22%3A%22integration%22%2C%22integrationSlug%22%3A%22upstash%22%2C%22productSlug%22%3A%22upstash-kv%22%2C%22protocol%22%3A%22storage%22%2C%22allowConnectExistingProduct%22%3Atrue%7D%5D)
+[![Deploy with Vercel](https://vercel.com/button)](https://vercel.com/new/clone?repository-url=https%3A%2F%2Fgithub.com%2FNYLLON-SOFTWARE%2Fember&project-name=ember&repository-name=ember&env=EMBER_SETUP_PASSWORD&envDescription=Make%20up%20a%20setup%20password%20nobody%20would%20guess.%20Ember%20asks%20for%20it%20once%20on%20the%20setup%20page%20so%20only%20you%20can%20claim%20the%20workspace.&stores=%5B%7B%22type%22%3A%22blob%22%2C%22access%22%3A%22private%22%7D%2C%7B%22type%22%3A%22integration%22%2C%22integrationSlug%22%3A%22tursocloud%22%2C%22productSlug%22%3A%22database%22%2C%22protocol%22%3A%22storage%22%2C%22allowConnectExistingProduct%22%3Atrue%7D%2C%7B%22type%22%3A%22integration%22%2C%22integrationSlug%22%3A%22upstash%22%2C%22productSlug%22%3A%22upstash-kv%22%2C%22protocol%22%3A%22storage%22%2C%22allowConnectExistingProduct%22%3Atrue%7D%5D)
 
 The Deploy Button provisions (or connects existing) Private Vercel Blob, Turso Cloud, and Upstash
 Redis stores inline and only asks for `EMBER_SETUP_PASSWORD`.
@@ -27,6 +27,10 @@ Redis stores inline and only asks for `EMBER_SETUP_PASSWORD`.
 | `SESSION_SECRET` | Optional | Auto-generated (32 random bytes) and persisted in Private Vercel Blob (`__system/session-secret`) on first boot when omitted. Set explicitly to override. |
 
 ## Updating
+
+The button copies Ember's `main`, without its workflows. Add Update Ember's to your copy, as
+[Updating](../../docs/self-hosting.md#updating) says, and each of Ember's releases comes to it as a
+pull request, whose merge into the copy's `main` deploys it.
 
 Each production deployment replaces the Daemon, and only one runs at a time. For the two to four
 seconds between them, tabs lose their connection and get it back by themselves, and whatever else is

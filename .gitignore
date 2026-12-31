@@ -22,4 +22,3 @@ apps/vercel/public/
 apps/vercel/.stress-results/
 apps/vercel/*.users.json
 .stress-users*.json
-
