@@ -101,7 +101,7 @@ describe("Vercel Speed Insights", () => {
     expect(isLocalhostHostname("::1")).toBe(true);
     expect(isLocalhostHostname("[::1]")).toBe(true);
     expect(isLocalhostHostname("app.localhost")).toBe(true);
-    expect(isLocalhostHostname("ember-delete.vercel.app")).toBe(false);
+    expect(isLocalhostHostname("app.vercel.app")).toBe(false);
     expect(isLocalhostHostname("chat.example.com")).toBe(false);
   });
 
@@ -134,13 +134,13 @@ describe("Vercel Speed Insights", () => {
 
     const routeUpdates: Array<string | null> = [];
     const listeners = new Map<string, Array<() => void>>();
-    const location = { hostname: "ember-delete.vercel.app", pathname: "/rooms/r123" };
+    const location = { hostname: "app.vercel.app", pathname: "/rooms/r123" };
     const history = {
       pushState(_data: unknown, _unused: string, url?: string | URL | null) {
-        if (typeof url === "string") location.pathname = new URL(url, "https://ember-delete.vercel.app").pathname;
+        if (typeof url === "string") location.pathname = new URL(url, "https://app.vercel.app").pathname;
       },
       replaceState(_data: unknown, _unused: string, url?: string | URL | null) {
-        if (typeof url === "string") location.pathname = new URL(url, "https://ember-delete.vercel.app").pathname;
+        if (typeof url === "string") location.pathname = new URL(url, "https://app.vercel.app").pathname;
       },
     };
     const browserGlobal = {
@@ -206,16 +206,16 @@ describe("Vercel Speed Insights", () => {
       });
       const code = Buffer.from(result.outputFiles[0]!.contents).toString("utf8");
       const appended: Array<{ src: string; defer: boolean; dataset: Record<string, string | undefined> }> = [];
-      const location = { hostname: "ember-delete.vercel.app", pathname: "/rooms/r42" };
+      const location = { hostname: "app.vercel.app", pathname: "/rooms/r42" };
       const fakeGlobal: Record<string, unknown> = {
         URL,
         location,
         history: {
           pushState(_d: unknown, _u: string, url?: string) {
-            if (url) location.pathname = new URL(url, "https://ember-delete.vercel.app").pathname;
+            if (url) location.pathname = new URL(url, "https://app.vercel.app").pathname;
           },
           replaceState(_d: unknown, _u: string, url?: string) {
-            if (url) location.pathname = new URL(url, "https://ember-delete.vercel.app").pathname;
+            if (url) location.pathname = new URL(url, "https://app.vercel.app").pathname;
           },
         },
         addEventListener() {},

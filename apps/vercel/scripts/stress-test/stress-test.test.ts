@@ -4,15 +4,18 @@ import http from "node:http";
 import os from "node:os";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
+import { setTimeout as sleep } from "node:timers/promises";
 import { loadWorkerModule, type FileMultipartPart } from "@ember/node-host";
+import type { Bootstrap, Me, WorkspaceSettings } from "@ember/protocol";
 import { createClient } from "@libsql/client";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { BlobHeadInfo, BlobPutResult, VercelBlobBackend } from "../../src/blob/file-store.ts";
 import { startDaemonProcess } from "../../src/daemon/runtime.ts";
 import { EmberHttpGateway } from "../../src/gateway/http-gateway.ts";
 import { EmberWsGateway } from "../../src/gateway/ws-gateway.ts";
 import { InMemoryRelay } from "../../src/relay/redis-relay.ts";
 import { runStressSuite } from "./cli.ts";
+import type { RequestOptions, Session, StressEmberClient } from "./client.ts";
 import {
   createFakeUserSpecs,
   createMinimalPdf,
@@ -20,7 +23,10 @@ import {
   createSolidPng,
   sha256Hex,
 } from "./fixtures.ts";
-import { renderMarkdownReport, summarizeLatency, type StressReport } from "./stats.ts";
+import { banFromOwnAddress } from "./phase-features.ts";
+import { runSetupAndProvisioning, type ProvisionedUser, type SetupConfig } from "./phase-setup.ts";
+import { runPool } from "./pool.ts";
+import { CheckRunner, renderMarkdownReport, summarizeLatency, type StressReport } from "./stats.ts";
 import { loadUsersCache } from "./users-cache.ts";
 
 const SETUP_PASSWORD = "local-stress-setup-password-2026";
@@ -252,7 +258,7 @@ describe("Vercel stress-test harness unit tests", () => {
     });
 
     const mockReport: StressReport = {
-      targetUrl: "https://ember-delete.vercel.app",
+      targetUrl: "https://app.vercel.app",
       tag: "unit",
       scale: "light",
       startedAt: "2026-12-08T00:00:00.000Z",
@@ -274,7 +280,155 @@ describe("Vercel stress-test harness unit tests", () => {
     };
     const md = renderMarkdownReport(mockReport);
     expect(md).toContain("Stress Test Scorecard (PASS)");
-    expect(md).toContain("https://ember-delete.vercel.app");
+    expect(md).toContain("https://app.vercel.app");
+  });
+
+  it("lifts a ban on its own address that went through, and skips the check", async () => {
+    // The first try at lifting it comes from the address it blocks.
+    const answers = [200, 429, 200];
+    const asked: string[] = [];
+    const client = {
+      request: async (pathname: string, { method }: RequestOptions) => {
+        asked.push(`${method} ${pathname}`);
+        return new Response(null, { status: answers.shift()! });
+      },
+      signIn: async () => ({ cookie: "new" }),
+    } as unknown as StressEmberClient;
+    const person = { spec: {}, session: { user: { id: "1" }, cookie: "old" } } as ProvisionedUser;
+
+    const runner = new CheckRunner({ verbose: false });
+    await runner.check("Phase 2", "Bans", "Own address", () => banFromOwnAddress(client, {} as Session, person));
+    expect(runner.results).toMatchObject([{ name: "Own address", status: "skip" }]);
+    expect(asked).toEqual(["POST /api/users/1/ban", "DELETE /api/users/1/ban", "DELETE /api/users/1/ban"]);
+    expect(person.session.cookie).toBe("new");
+  });
+
+  it("starts nothing more once something in a pool fails, and waits for what's under way", async () => {
+    const started: number[] = [];
+    const ended: number[] = [];
+    const pool = runPool([0, 1, 2, 3], 2, async (item) => {
+      started.push(item);
+      await sleep(item === 0 ? 5 : 40);
+      if (item === 0) throw new Error("the first failed");
+      ended.push(item);
+    });
+    await expect(pool).rejects.toThrow("the first failed");
+    expect({ started, ended }).toEqual({ started: [0, 1], ended: [1] });
+  });
+});
+
+/** What setting up asks of a deployment, with the people and sessions kept in memory. */
+class FakeDeployment {
+  readonly origin = "https://app.vercel.app";
+  readonly #people = new Map<string, Me>();
+  readonly #sessions = new Map<string, string>();
+
+  /** Makes someone an administrator, or takes that away. */
+  setAdministrator(emailAddress: string, administrator: boolean): void {
+    this.#people.set(emailAddress, { ...this.#people.get(emailAddress)!, administrator });
+  }
+
+  endSession({ cookie }: Session): void {
+    this.#sessions.delete(cookie);
+  }
+
+  async request(pathname: string, { method, session }: RequestOptions = {}): Promise<Response> {
+    if (pathname === "/api/session" && method === "DELETE") this.endSession(session!);
+    const user = this.#people.get(this.#sessions.get(session?.cookie ?? "") ?? "");
+    return user ? Response.json({ user }) : new Response(null, { status: 401 });
+  }
+
+  async signIn(emailAddress: string, password: string): Promise<Session> {
+    const cookie = randomUUID();
+    this.#sessions.set(cookie, emailAddress);
+    return { user: this.#people.get(emailAddress)!, cookie, emailAddress, password };
+  }
+
+  async join(_joinCode: string, { emailAddress, password }: { emailAddress: string; password: string }): Promise<Session> {
+    if (this.#people.has(emailAddress)) throw new Error("That email address is taken");
+    this.#people.set(emailAddress, { id: randomUUID(), name: emailAddress, administrator: false } as Me);
+    return this.signIn(emailAddress, password);
+  }
+
+  async firstRun(person: { emailAddress: string; password: string }): Promise<Session> {
+    await this.join("", person);
+    this.setAdministrator(person.emailAddress, true);
+    return this.signIn(person.emailAddress, person.password);
+  }
+
+  async settings(): Promise<WorkspaceSettings> {
+    return { canAdminister: true, joinCode: "code" } as WorkspaceSettings;
+  }
+
+  async json(): Promise<void> {}
+}
+
+describe("Vercel stress-test setup", () => {
+  let dir: string;
+  let usersFile: string;
+  let deployment: FakeDeployment;
+
+  beforeEach(() => {
+    dir = mkdtempSync(path.join(os.tmpdir(), "ember-vercel-stress-setup-"));
+    usersFile = path.join(dir, "users.json");
+    deployment = new FakeDeployment();
+  });
+  afterEach(() => rmSync(dir, { recursive: true, force: true }));
+
+  const setUp = (setup: "pending" | "complete", config: Partial<SetupConfig> = {}) =>
+    runSetupAndProvisioning(
+      deployment as unknown as StressEmberClient,
+      new CheckRunner({ verbose: false }),
+      { bootstrap: { setup } as Bootstrap, host: null },
+      { tag: "setup", userCount: 6, usersFile, ...config },
+    );
+  const savedUsers = () => loadUsersCache(usersFile, deployment.origin)!.users;
+
+  it("keeps the administrator it makes, whatever fails next", async () => {
+    vi.spyOn(deployment, "settings").mockRejectedValueOnce(new Error("the connection dropped"));
+    await expect(setUp("pending")).rejects.toThrow("without joinCode");
+
+    const { admin } = await setUp("complete");
+    expect(admin.user.administrator).toBe(true);
+    expect(admin.password).toBeTruthy();
+  });
+
+  it("signs in as the administrator it's given when the one it kept isn't one any more", async () => {
+    const { admin, users } = await setUp("pending");
+    const [next] = users;
+    deployment.setAdministrator(admin.emailAddress!, false);
+    deployment.setAdministrator(next!.spec.emailAddress, true);
+
+    await expect(setUp("complete")).rejects.toThrow("no admin session");
+    const again = await setUp("complete", { adminEmail: next!.spec.emailAddress, adminPassword: next!.spec.password });
+    expect(again.admin.user.id).toBe(next!.session.user.id);
+  });
+
+  it("keeps whoever joins when someone can't, and asks for no address twice", async () => {
+    const join = deployment.join.bind(deployment);
+    vi.spyOn(deployment, "join").mockImplementation(async (joinCode, person) => {
+      const session = await join(joinCode, person);
+      // The third joins, but the answer never comes back.
+      if (person.emailAddress.startsWith("setup.user003@")) throw new Error("the connection dropped");
+      return session;
+    });
+    await setUp("pending");
+    const kept = savedUsers();
+    expect(kept.length).toBeGreaterThanOrEqual(2);
+
+    const { users } = await setUp("complete");
+    expect(users.map((user) => user.spec.index)).toEqual(expect.arrayContaining(kept.map((user) => user.spec.index)));
+    expect(users).toHaveLength(6);
+  });
+
+  it("asks for no address twice once a session has ended and a smaller run has left it out", async () => {
+    await setUp("pending", { userCount: 8 });
+    deployment.endSession(savedUsers().at(-1)!.session);
+
+    await setUp("complete", { userCount: 6 });
+    expect(savedUsers()).toHaveLength(7);
+    const { users } = await setUp("complete", { userCount: 8 });
+    expect(users).toHaveLength(8);
   });
 });
 

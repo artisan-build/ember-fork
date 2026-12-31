@@ -1,9 +1,10 @@
 import { randomBytes } from "node:crypto";
-import type { Bootstrap, HostInfo } from "@ember/protocol";
+import type { Bootstrap, HostInfo, Me } from "@ember/protocol";
 import type { Session, StressEmberClient } from "./client.ts";
 import { createFakeUserSpecs, createSolidPng, type FakeUserSpec } from "./fixtures.ts";
+import { runPool } from "./pool.ts";
 import { assert, type CheckRunner } from "./stats.ts";
-import { hydrateFakeUserSpec, loadUsersCache, saveUsersCache } from "./users-cache.ts";
+import { hydrateFakeUserSpec, lastIndexIn, loadUsersCache, saveUsersCache } from "./users-cache.ts";
 
 export interface SetupConfig {
   readonly tag: string;
@@ -33,32 +34,16 @@ export interface SetupContext {
   readonly reusedFromCache: number;
 }
 
-async function runPool<T, R>(
-  items: readonly T[],
-  concurrency: number,
-  worker: (item: T, index: number) => Promise<R>,
-): Promise<R[]> {
-  const results = new Array<R>(items.length);
-  let next = 0;
-  async function lane(): Promise<void> {
-    while (next < items.length) {
-      const idx = next++;
-      results[idx] = await worker(items[idx]!, idx);
-    }
-  }
-  const lanes = Array.from({ length: Math.min(concurrency, items.length) }, () => lane());
-  await Promise.all(lanes);
-  return results;
-}
-
-async function isSessionAlive(client: StressEmberClient, session: Session): Promise<boolean> {
+/** Whom `session` signs in, as they are now, or null once it has ended. */
+async function signedInUser(client: StressEmberClient, session: Session): Promise<Me | null> {
   const res = await client.request("/api/me", {
     method: "GET",
     session,
     expected: [200, 401],
   });
+  if (res.status === 200) return ((await res.json()) as { user: Me }).user;
   await res.text();
-  return res.status === 200;
+  return null;
 }
 
 export async function runPreflight(
@@ -135,7 +120,29 @@ export async function runSetupAndProvisioning(
 ): Promise<SetupContext> {
   const { bootstrap } = preflight;
   const cached = config.usersFile ? loadUsersCache(config.usersFile, client.origin) : null;
+  const poolTag = cached?.tag ?? config.tag;
+  const users: ProvisionedUser[] = [];
+  let lastUserIndex = cached ? lastIndexIn(cached) : 0;
+  let joinCode = "";
   let admin: Session | null = null;
+
+  /** Saves everyone made so far to `--users-file`, so that a run that fails after this can be run again. */
+  function saveEveryone(administrator: Session): void {
+    if (!config.usersFile) return;
+    saveUsersCache(config.usersFile, {
+      version: 1,
+      origin: client.origin,
+      tag: poolTag,
+      joinCode,
+      admin: administrator,
+      users: users.map(({ spec, session }) => {
+        const { avatar: _omitAvatar, ...rest } = spec;
+        return { spec: rest, session };
+      }),
+      lastUserIndex,
+      updatedAt: new Date().toISOString(),
+    });
+  }
 
   if (bootstrap.setup === "pending") {
     await runner.check("Phase 1", "Bootstrap & Auth", "First-run setup check + admin creation", async () => {
@@ -168,13 +175,13 @@ export async function runSetupAndProvisioning(
         config.setupPassword,
         adminAvatar,
       );
+      saveEveryone(admin);
       assert(admin.user.administrator, "first-run user must be an administrator");
       return `created admin ${admin.user.id}`;
     });
-  } else if (cached?.admin && (await isSessionAlive(client, cached.admin))) {
+  } else if (cached && (await signedInUser(client, cached.admin))?.administrator) {
     await runner.check("Phase 1", "Bootstrap & Auth", "Reuse cached admin session from --users-file", async () => {
       admin = cached.admin;
-      assert(admin.user.administrator, `cached user ${admin.user.name} is not an administrator`);
       return `reused admin ${admin.user.name} (${admin.user.id})`;
     });
   } else {
@@ -194,7 +201,6 @@ export async function runSetupAndProvisioning(
   }
   const adminSession: Session = admin;
 
-  let joinCode = "";
   await runner.check("Phase 1", "Bootstrap & Auth", "Read join code from GET /api/account", async () => {
     const settings = await client.settings(adminSession);
     assert(settings.canAdminister, "admin should have canAdminister=true");
@@ -209,7 +215,6 @@ export async function runSetupAndProvisioning(
 
   const neededPoolUsers = Math.max(6, config.userCount);
   const concurrency = config.joinConcurrency ?? 4;
-  const users: ProvisionedUser[] = [];
   let reusedFromCache = 0;
 
   if (cached && cached.users.length > 0) {
@@ -220,7 +225,7 @@ export async function runSetupAndProvisioning(
       async () => {
         const checks = await runPool(cached.users, 8, async (entry) => ({
           entry,
-          alive: await isSessionAlive(client, entry.session),
+          alive: (await signedInUser(client, entry.session)) !== null,
         }));
         for (const { entry, alive } of checks) {
           if (alive) {
@@ -240,19 +245,16 @@ export async function runSetupAndProvisioning(
   const newlyProvisioned: ProvisionedUser[] = [];
 
   if (deficit > 0) {
-    const maxIndex = Math.max(
-      cached?.users.reduce((max, u) => Math.max(max, u.spec.index), 0) ?? 0,
-      users.reduce((max, u) => Math.max(max, u.spec.index), 0),
-    );
-    const poolTag = cached?.tag ?? config.tag;
-    const newSpecs = createFakeUserSpecs(deficit, poolTag, maxIndex + 1);
+    const newSpecs = createFakeUserSpecs(deficit, poolTag, lastUserIndex + 1);
+    // Whether or not they all join, since the address of one whose answer is lost may be taken.
+    lastUserIndex += deficit;
 
     await runner.check(
       "Phase 1",
       "Fake Users",
       `Provision ${deficit} ${reusedFromCache > 0 ? "additional " : ""}fake users with PNG avatars via POST /api/join/:code`,
       async () => {
-        const created = await runPool(newSpecs, concurrency, async (spec) => {
+        await runPool(newSpecs, concurrency, async (spec) => {
           const session = await client.join(
             joinCode,
             {
@@ -262,14 +264,13 @@ export async function runSetupAndProvisioning(
             },
             spec.avatar,
           );
-          return { spec, session };
+          newlyProvisioned.push({ spec, session });
         });
-        assert(created.length === deficit, `expected ${deficit} users, got ${created.length}`);
-        newlyProvisioned.push(...created);
-        users.push(...created);
-        return `${created.length} fake users joined cleanly (pool total=${users.length})`;
+        return `${newlyProvisioned.length} fake users joined cleanly (pool total=${users.length + newlyProvisioned.length})`;
       },
     );
+    users.push(...newlyProvisioned.sort((a, b) => a.spec.index - b.spec.index));
+    saveEveryone(adminSession);
 
     await runner.check(
       "Phase 1",
@@ -380,21 +381,8 @@ export async function runSetupAndProvisioning(
     },
   );
 
-  // Persist pool AFTER sign-out/re-sign-in so users[0] always has its latest valid cookie saved.
-  if (config.usersFile) {
-    saveUsersCache(config.usersFile, {
-      version: 1,
-      origin: client.origin,
-      tag: cached?.tag ?? config.tag,
-      joinCode,
-      admin: adminSession,
-      users: users.map(({ spec, session }) => {
-        const { avatar: _omitAvatar, ...rest } = spec;
-        return { spec: rest, session };
-      }),
-      updatedAt: new Date().toISOString(),
-    });
-  }
+  // Again after signing out and back in, so that the first of them is saved with a session that works.
+  saveEveryone(adminSession);
 
   return {
     bootstrap,

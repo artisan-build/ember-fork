@@ -4,6 +4,7 @@ import {
   CONTROL_CHANNEL,
   STREAM_IN,
   dedupKeyOf,
+  leftOffKeyOf,
   pubsubOf,
   seqKeyOf,
   streamOutOf,
@@ -15,7 +16,15 @@ import {
 const STREAM_MAXLEN = 20_000;
 const GATEWAY_OUT_TTL_SEC = 86_400;
 const PUBLISH_DEDUP_TTL_SEC = 300;
+/** Longer than a site should go without a Daemon. The next one skips what's too old by then anyway. */
+const LEFT_OFF_TTL_SEC = 86_400;
+/** A gateway gives up on a request 25 seconds after sending the last of it, and a Daemon needs time to answer. */
+const STILL_AWAITED_MS = 20_000;
+/** A gateway's Function may run this long, so no upload takes longer to arrive. */
+const LONGEST_UPLOAD_MS = 300_000;
 const CLOSE_QUIT_TIMEOUT_MS = 2_000;
+const LISTEN_RETRY_MIN_MS = 250;
+const LISTEN_RETRY_MAX_MS = 10_000;
 
 /**
  * Resolves the Redis TCP/TLS connection URL from `REDIS_URL`, falling back to
@@ -44,6 +53,26 @@ export function compareStreamId(a: string, b: string): number {
   const bSeq = bDash === -1 ? 0 : Number(b.slice(bDash + 1));
   if (aSeq === bSeq) return 0;
   return aSeq < bSeq ? -1 : 1;
+}
+
+/** The stream ID of the moment `ms` before `now`. */
+const idBefore = (now: number, ms: number): string => `${now - ms}-0`;
+
+type InListener = (msg: RelayInEnvelope, streamId: string) => Promise<void> | void;
+
+/**
+ * Has `onMessage` hear only what a Daemon that starts at `now` can still answer. Of what was sent too long
+ * ago, that's uploads, as the rest of one may still be coming, but none whose end is as old.
+ */
+function hearAwaited(now: number, onMessage: InListener): InListener {
+  const awaitedSince = idBefore(now, STILL_AWAITED_MS);
+  return (msg, streamId) => {
+    if (compareStreamId(streamId, awaitedSince) > 0) return onMessage(msg, streamId);
+    if (msg.type === "http.req.end") {
+      return onMessage({ type: "http.req.abort", reqId: msg.reqId, gatewayId: msg.gatewayId }, streamId);
+    }
+    if (msg.type.startsWith("http.req.")) return onMessage(msg, streamId);
+  };
 }
 
 /**
@@ -76,14 +105,20 @@ export interface ConsumeOptions {
   readonly onReady?: () => void;
 }
 
+export interface ConsumeInOptions extends ConsumeOptions {
+  /** The Daemon's lease generation. It reads on from where the one before it left off, but for what's too old. */
+  readonly leaseGen?: number;
+}
+
 export interface EmberRelay {
   publishIn(msg: RelayInEnvelope): Promise<string>;
   publishOut(gatewayId: string, msg: RelayOutEnvelope): Promise<string>;
   publishControl(msg: ControlEnvelope): Promise<void>;
+  /** Resolves after `signal` aborts, once the Daemon of the next `leaseGen` can read on from there. */
   consumeIn(
     signal: AbortSignal,
-    onMessage: (msg: RelayInEnvelope, streamId: string) => Promise<void> | void,
-    options?: ConsumeOptions,
+    onMessage: InListener,
+    options?: ConsumeInOptions,
   ): Promise<void>;
   consumeOut(
     gatewayId: string,
@@ -158,6 +193,8 @@ function createRedisConnection(url: string, label: string): Redis {
     maxRetriesPerRequest: null,
     enableReadyCheck: true,
     keepAlive: 15_000,
+    // `listenOnEachConnection` does it instead.
+    autoResubscribe: false,
     retryStrategy(times) {
       return Math.min(2_000, 100 * times);
     },
@@ -166,6 +203,35 @@ function createRedisConnection(url: string, label: string): Redis {
     console.error(`[ember:redis:${label}] error:`, error.message);
   });
   return client;
+}
+
+/**
+ * Runs `listen` on each connection that `sub` makes, until it works. It waits for each to be ready, since
+ * ioredis drops one that subscribes sooner and leaves the next deaf. Nor is subscribing again left to
+ * ioredis: were Redis to refuse, as Upstash does once a plan's requests are used up, that would end the
+ * process.
+ */
+function listenOnEachConnection(
+  sub: Redis,
+  label: string,
+  signal: AbortSignal,
+  listen: () => Promise<void>,
+): void {
+  sub.on("ready", async () => {
+    for (let retryMs = LISTEN_RETRY_MIN_MS; !signal.aborted; retryMs = Math.min(LISTEN_RETRY_MAX_MS, retryMs * 2)) {
+      try {
+        await listen();
+        return;
+      } catch (error) {
+        if (signal.aborted) return;
+        console.error(
+          `[ember:redis:${label}] error:`,
+          error instanceof Error ? error.message : String(error),
+        );
+        await new Promise<void>((resolve) => setTimeout(resolve, retryMs).unref());
+      }
+    }
+  });
 }
 
 /**
@@ -217,10 +283,37 @@ export class RedisRelay implements EmberRelay {
 
   async consumeIn(
     signal: AbortSignal,
-    onMessage: (msg: RelayInEnvelope, streamId: string) => Promise<void> | void,
-    options?: ConsumeOptions,
+    onMessage: InListener,
+    options: ConsumeInOptions = {},
   ): Promise<void> {
-    await this.#consumeStream<RelayInEnvelope>(STREAM_IN, "$", signal, onMessage, options);
+    const { leaseGen } = options;
+    let start: string | null = null;
+    let hear = onMessage;
+    const leftOffAt = await this.#consumeStream<RelayInEnvelope>(
+      STREAM_IN,
+      async () => {
+        // Found once, or what's asked between one try at listening and the next would go unheard.
+        start ??= await this.#findInStart(leaseGen);
+        // By Redis's clock, as that's what dates the stream.
+        const now = Number((await this.#pub.time())[0]) * 1_000;
+        hear = hearAwaited(now, onMessage);
+        const oldest = idBefore(now, LONGEST_UPLOAD_MS);
+        return compareStreamId(start, oldest) > 0 ? start : oldest;
+      },
+      signal,
+      (msg, streamId) => hear(msg, streamId),
+      options,
+    );
+    if (leaseGen === undefined || leftOffAt === null) return;
+    await this.#pub.set(leftOffKeyOf(STREAM_IN, leaseGen), leftOffAt, "EX", LEFT_OFF_TTL_SEC);
+  }
+
+  /** Where the Daemon before this one left off, or else the end of the stream. */
+  async #findInStart(leaseGen: number | undefined): Promise<string> {
+    const leftOffAt = leaseGen === undefined ? null : await this.#pub.get(leftOffKeyOf(STREAM_IN, leaseGen - 1));
+    if (leftOffAt !== null) return leftOffAt;
+    const [latest] = await this.#pub.xrevrange(STREAM_IN, "+", "-", "COUNT", 1);
+    return latest?.[0] ?? "0-0";
   }
 
   async consumeOut(
@@ -233,7 +326,7 @@ export class RedisRelay implements EmberRelay {
     // published while SUBSCRIBE establishes are never missed.
     await this.#consumeStream<RelayOutEnvelope>(
       streamOutOf(gatewayId),
-      "0-0",
+      async () => "0-0",
       signal,
       onMessage,
       options,
@@ -278,13 +371,12 @@ export class RedisRelay implements EmberRelay {
         });
     });
 
-    let sawReady = false;
-    sub.on("ready", () => {
-      if (signal.aborted) return;
-      if (sawReady) {
-        void sub.subscribe(CONTROL_CHANNEL).catch(() => {});
-      }
-      sawReady = true;
+    let listening = false;
+    listenOnEachConnection(sub, "control", signal, async () => {
+      await sub.subscribe(CONTROL_CHANNEL);
+      if (signal.aborted || listening) return;
+      listening = true;
+      options?.onReady?.();
     });
 
     await new Promise<void>((resolve) => {
@@ -301,36 +393,20 @@ export class RedisRelay implements EmberRelay {
         return;
       }
       signal.addEventListener("abort", cleanup, { once: true });
-
-      void (async () => {
-        try {
-          await sub.subscribe(CONTROL_CHANNEL);
-          if (!signal.aborted) {
-            options?.onReady?.();
-          }
-        } catch (error) {
-          if (!signal.aborted) {
-            console.error(
-              "[ember:redis:control] subscribe error:",
-              error instanceof Error ? error.message : String(error),
-            );
-            options?.onReady?.();
-          }
-        }
-      })();
     });
   }
 
+  /** Answers the ID it had read up to when `signal` aborted, or null if it never got to listen. */
   async #consumeStream<T>(
     streamKey: string,
-    startId: "$" | "0-0",
+    findStartId: () => Promise<string>,
     signal: AbortSignal,
     onMessage: (msg: T, streamId: string) => Promise<void> | void,
     options?: ConsumeOptions,
-  ): Promise<void> {
+  ): Promise<string | null> {
     if (signal.aborted) {
       options?.onReady?.();
-      return;
+      return null;
     }
 
     const sub = createRedisConnection(this.#redisUrl, `ps:${streamKey}`);
@@ -374,6 +450,7 @@ export class RedisRelay implements EmberRelay {
               let readCount = 0;
               for (const [, entries] of reply) {
                 for (const [id, fields] of entries) {
+                  if (signal.aborted) return;
                   readCount += 1;
                   if (compareStreamId(id, cursor) <= 0) continue;
                   cursor = id;
@@ -439,16 +516,21 @@ export class RedisRelay implements EmberRelay {
       });
     });
 
-    let sawReady = false;
-    sub.on("ready", () => {
+    listenOnEachConnection(sub, streamKey, signal, async () => {
+      // Find the start BEFORE subscribing so any publish during SUBSCRIBE
+      // is captured by the initial drainStream() with zero race window.
+      const start = initialized ? cursor : await findStartId();
       if (signal.aborted) return;
-      if (sawReady) {
-        void sub
-          .subscribe(channel)
-          .then(() => drainStream())
-          .catch(() => {});
+
+      await sub.subscribe(channel);
+      if (signal.aborted) return;
+
+      if (!initialized) {
+        cursor = start;
+        initialized = true;
+        options?.onReady?.();
       }
-      sawReady = true;
+      drainStream();
     });
 
     await new Promise<void>((resolve) => {
@@ -465,47 +547,8 @@ export class RedisRelay implements EmberRelay {
         return;
       }
       signal.addEventListener("abort", cleanup, { once: true });
-
-      void (async () => {
-        try {
-          // Anchor tail cursor BEFORE subscribing so any publish during SUBSCRIBE
-          // is captured by the initial drainStream() with zero race window.
-          if (startId === "$") {
-            const latest = (await this.#pub.xrevrange(streamKey, "+", "-", "COUNT", 1)) as
-              | [string, string[]][]
-              | null;
-            if (latest && latest.length > 0) {
-              const [id, fields] = latest[0]!;
-              cursor = id;
-              const parsed = parseStreamEntry<T>(fields);
-              if (parsed && parsed.seq > 0) {
-                expectedSeq = parsed.seq + 1;
-              }
-            } else {
-              const currentSeq = Number((await this.#pub.get(seqKeyOf(streamKey))) ?? 0);
-              expectedSeq = currentSeq + 1;
-              cursor = "0-0";
-            }
-          }
-          if (signal.aborted) return;
-
-          await sub.subscribe(channel);
-          if (signal.aborted) return;
-
-          initialized = true;
-          options?.onReady?.();
-          drainStream();
-        } catch (error) {
-          if (!signal.aborted) {
-            console.error(
-              `[ember:redis:init:${streamKey}] error:`,
-              error instanceof Error ? error.message : String(error),
-            );
-            options?.onReady?.();
-          }
-        }
-      })();
     });
+    return initialized ? cursor : null;
   }
 
   async close(): Promise<void> {
@@ -558,6 +601,7 @@ export class InMemoryRelay implements EmberRelay {
   #inSeq = 0;
   readonly #inStream: StoredStreamEntry<RelayInEnvelope>[] = [];
   readonly #inConsumers = new Set<StreamConsumer<RelayInEnvelope>>();
+  readonly #inLeftOffAt = new Map<number, number>();
 
   readonly #outSeqs = new Map<string, number>();
   readonly #outStreams = new Map<string, StoredStreamEntry<RelayOutEnvelope>[]>();
@@ -633,26 +677,32 @@ export class InMemoryRelay implements EmberRelay {
 
   async consumeIn(
     signal: AbortSignal,
-    onMessage: (msg: RelayInEnvelope, streamId: string) => Promise<void> | void,
-    options?: ConsumeOptions,
+    onMessage: InListener,
+    options: ConsumeInOptions = {},
   ): Promise<void> {
+    const { leaseGen, onReady } = options;
     if (signal.aborted) {
-      options?.onReady?.();
+      onReady?.();
       return;
     }
+    const leftOffAt = this.#inLeftOffAt.get((leaseGen ?? 0) - 1) ?? this.#inSeq;
+    const oldest = idBefore(Date.now(), LONGEST_UPLOAD_MS);
+    const unheard = this.#inStream.find(({ seq, id }) => seq > leftOffAt && compareStreamId(id, oldest) > 0);
     const consumer: StreamConsumer<RelayInEnvelope> = {
-      // Tail semantics ("$"): only receive entries published after subscription starts.
-      expectedSeq: this.#inSeq + 1,
+      // Tail semantics ("$") unless the last Daemon left off: only receive entries published from now on.
+      expectedSeq: unheard?.seq ?? this.#inSeq + 1,
       chain: Promise.resolve(),
       signal,
-      onMessage,
+      onMessage: hearAwaited(Date.now(), onMessage),
     };
     this.#inConsumers.add(consumer);
-    options?.onReady?.();
+    onReady?.();
+    this.#deliverFromStream(this.#inStream, consumer);
 
     await new Promise<void>((resolve) => {
       const cleanup = () => {
         this.#inConsumers.delete(consumer);
+        if (leaseGen !== undefined) this.#inLeftOffAt.set(leaseGen, consumer.expectedSeq - 1);
         resolve();
       };
       if (signal.aborted) {

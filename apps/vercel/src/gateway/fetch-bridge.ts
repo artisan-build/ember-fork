@@ -65,6 +65,16 @@ function requestToIncomingMessage(request: Request): IncomingMessage {
   return req;
 }
 
+function plainResponse(text: string, status: number): Response {
+  return new Response(text, {
+    status,
+    headers: {
+      "Content-Type": "text/plain; charset=utf-8",
+      "Cache-Control": "no-store",
+    },
+  });
+}
+
 class FetchBridgeResponse extends EventEmitter {
   statusCode = 200;
   statusMessage = "";
@@ -221,24 +231,30 @@ class FetchBridgeResponse extends EventEmitter {
   }
 
   destroy(error?: Error): this {
+    return this.#stop(plainResponse("Bad Gateway", 502), (body) =>
+      body.error(error ?? new Error("Response stream aborted.")),
+    );
+  }
+
+  /** Stops once the client has gone. An error would reach nobody, but Vercel logs it as the Function's own. */
+  abandon(): this {
+    return this.#stop(plainResponse("Request Aborted", 499), (body) => body.close());
+  }
+
+  #stop(
+    unanswered: Response,
+    stopBody: (body: ReadableStreamDefaultController<Uint8Array>) => void,
+  ): this {
     if (this.destroyed) return this;
     this.destroyed = true;
 
     if (!this.#responseResolved) {
       this.#responseResolved = true;
-      this.#resolveResponse(
-        new Response("Bad Gateway", {
-          status: 502,
-          headers: {
-            "Content-Type": "text/plain; charset=utf-8",
-            "Cache-Control": "no-store",
-          },
-        }),
-      );
+      this.#resolveResponse(unanswered);
     } else if (!this.#streamClosed && this.#controller !== null) {
       this.#streamClosed = true;
       try {
-        this.#controller.error(error ?? new Error("Response stream aborted."));
+        stopBody(this.#controller);
       } catch {
         // Ignore if stream was already closed or errored.
       }
@@ -318,15 +334,7 @@ export function handleFetchRequest(
   request: Request,
 ): Promise<Response> {
   if (request.signal?.aborted) {
-    return Promise.resolve(
-      new Response("Request Aborted", {
-        status: 499,
-        headers: {
-          "Content-Type": "text/plain; charset=utf-8",
-          "Cache-Control": "no-store",
-        },
-      }),
-    );
+    return Promise.resolve(plainResponse("Request Aborted", 499));
   }
 
   const req = requestToIncomingMessage(request);
@@ -339,7 +347,7 @@ export function handleFetchRequest(
 
   const onSignalAbort = () => {
     if (!res.destroyed && !res.writableEnded) {
-      res.destroy(new Error("Client request aborted."));
+      res.abandon();
     }
   };
 

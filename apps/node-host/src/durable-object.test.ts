@@ -63,6 +63,28 @@ function createDeferred<T = void>(): Deferred<T> {
   return { promise, resolve, reject };
 }
 
+const aMoment = () => new Promise<void>((resolve) => setTimeout(resolve, 5));
+
+/** A state store whose writes each take a moment, as a database across the network's do. */
+function createSlowStateStore(untilAnswered: () => Promise<void> = aMoment): DurableObjectStateStore {
+  const backing = createSqliteDoStateStore(":memory:");
+  const slowly = async (write: () => void | Promise<void>): Promise<void> => {
+    await untilAnswered();
+    await write();
+  };
+  return {
+    loadObject: (ns, idHex) => backing.loadObject(ns, idHex),
+    listObjects: (ns) => backing.listObjects(ns),
+    putEntries: (...args) => slowly(() => backing.putEntries(...args)),
+    deleteKeys: (...args) => slowly(() => backing.deleteKeys(...args)),
+    setAlarm: (...args) => slowly(() => backing.setAlarm(...args)),
+    deleteObject: (...args) => slowly(() => backing.deleteObject(...args)),
+    clearNamespace: (ns) => slowly(() => backing.clearNamespace(ns)),
+    clearAll: () => slowly(() => backing.clearAll()),
+    close: () => backing.close(),
+  };
+}
+
 async function flushMicrotasks(turns = 6): Promise<void> {
   for (let i = 0; i < turns; i += 1) {
     await Promise.resolve();
@@ -1593,6 +1615,85 @@ describe("blockConcurrencyWhile & ctx.waitUntil", () => {
     expect(await runInDurableObject(stub, (_inst, state) => state.storage.get("count"))).toBe(3);
   });
 
+  it("keeps other calls out until a state store across the network has confirmed a write", async () => {
+    const store = createSlowStateStore();
+    let writing = false;
+    class CounterDO extends DurableObject<unknown> {
+      async bump(): Promise<number> {
+        const count = (await this.ctx.storage.get<number>("count")) ?? 0;
+        writing = true;
+        await this.ctx.storage.put("count", count + 1);
+        writing = false;
+        return count + 1;
+      }
+      peek(): boolean {
+        return writing;
+      }
+    }
+
+    const ns = createTrackedNamespace({ name: "SLOW_STORAGE_GATE_NS", ctor: CounterDO, getEnv: () => ({}) });
+    setNamespaceStateStore(ns, store);
+    const stub = ns.getByName("c1");
+
+    const counts = await Promise.all([stub.bump(), stub.bump(), stub.peek(), stub.bump(), stub.bump()]);
+    expect(counts).toEqual([1, 2, false, 3, 4]);
+    expect(await runInDurableObject(stub, (_inst, state) => state.storage.get("count"))).toBe(4);
+  });
+
+  it("turns away the calls waiting for a write when the object resets, however long the write takes", async () => {
+    const written = createDeferred();
+    class SavingDO extends DurableObject<unknown> {
+      async save(): Promise<void> {
+        setTimeout(() => this.ctx.abort("reset mid-write"), 5);
+        await this.ctx.storage.put("saved", true);
+      }
+      ping(): string {
+        return "pong";
+      }
+    }
+
+    const ns = createTrackedNamespace({ name: "STUCK_STORAGE_NS", ctor: SavingDO, getEnv: () => ({}) });
+    setNamespaceStateStore(ns, createSlowStateStore(() => written.promise));
+    const stub = ns.getByName("s1");
+
+    const save = stub.save();
+    await expect(stub.ping()).rejects.toThrow(/aborted: reset mid-write/);
+
+    written.resolve();
+    await save;
+    expect(await stub.ping()).toBe("pong");
+  });
+
+  it("never splits the storage reads and writes of calls already under way when writes take a moment", async () => {
+    const store = createSlowStateStore();
+    // Each call goes on in an event of its own, as when a database across the network answers it.
+    const queryDatabase = () => new Promise<void>((resolve) => setTimeout(resolve, 2));
+    class CounterDO extends DurableObject<unknown> {
+      async bump(): Promise<number> {
+        await queryDatabase();
+        const count = (await this.ctx.storage.get<number>("count")) ?? 0;
+        await this.ctx.storage.put("count", count + 1);
+        return count + 1;
+      }
+      async wakeBy(time: number): Promise<void> {
+        await queryDatabase();
+        const alarm = await this.ctx.storage.getAlarm();
+        if (alarm === null || alarm > time) await this.ctx.storage.setAlarm(time);
+      }
+    }
+
+    const ns = createTrackedNamespace({ name: "SLOW_STORAGE_TURNS_NS", ctor: CounterDO, getEnv: () => ({}) });
+    setNamespaceStateStore(ns, store);
+    const stub = ns.getByName("c1");
+
+    const counts = await Promise.all([stub.bump(), stub.bump(), stub.bump(), stub.bump()]);
+    expect(counts.sort()).toEqual([1, 2, 3, 4]);
+
+    const soonest = Date.now() + 60_000;
+    await Promise.all([stub.wakeBy(soonest + 2_000), stub.wakeBy(soonest), stub.wakeBy(soonest + 1_000)]);
+    expect(await runInDurableObject(stub, (_inst, state) => state.storage.getAlarm())).toBe(soonest);
+  });
+
   it("forwards ctx.waitUntil to options.onWaitUntil, drains cleanly, and absorbs teardown rejections", async () => {
     const forwarded: Promise<unknown>[] = [];
     let shuttingDown = false;
@@ -1905,6 +2006,35 @@ describe("blockConcurrencyWhile & ctx.waitUntil", () => {
     expect(rpcAbortCtors).toBe(1);
     // Subsequent fresh call reconstructs cleanly
     expect(await stub4.who()).toBe(2);
+  });
+
+  it("waits out a reset that starts just as the one a call waited for ends", async () => {
+    class EchoDO extends DurableObject<unknown> {
+      override fetch(): Response {
+        return new Response("ok");
+      }
+      ping(): string {
+        return "pong";
+      }
+    }
+    const ns = createTrackedNamespace({ name: "RESET_AGAIN_NS", ctor: EchoDO, getEnv: () => ({}) });
+    const stub = ns.getByName("a");
+
+    // The second reset starts a microtask later each time round, so it lands in every gap there is.
+    const failures = new Set<string>();
+    for (let turns = 0; turns < 12; turns += 1) {
+      const secondReset = ns.resetAll().then(async () => {
+        await flushMicrotasks(turns);
+        await ns.resetAll();
+      });
+      const calls = [stub.ping(), stub.fetch("https://do.local/"), runInDurableObject(stub, (instance) => instance.ping())];
+      for (const call of await Promise.allSettled(calls)) {
+        if (call.status === "rejected") failures.add((call.reason as Error).message);
+      }
+      await secondReset;
+    }
+    // A call already inside its object when the second reset starts is ended with it. No other fails.
+    expect([...failures]).toEqual(['Durable Object namespace "RESET_AGAIN_NS" has been disposed.']);
   });
 
   it("prevents disposed DO state.waitUntil() from hanging ns.drainWaitUntil() or leaking rejections after resetAll()", async () => {

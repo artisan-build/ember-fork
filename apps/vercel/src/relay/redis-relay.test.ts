@@ -1,5 +1,6 @@
+import { EventEmitter } from "node:events";
 import http from "node:http";
-import { describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi, type MockInstance } from "vitest";
 import {
   dedupKeyOf,
   headersToPairs,
@@ -15,11 +16,91 @@ import {
 import {
   InMemoryRelay,
   PUBLISH_STREAM_LUA,
+  RedisRelay,
   compareStreamId,
   parsePubSubFrame,
   parseStreamEntry,
   resolveRedisUrl,
+  type ConsumeInOptions,
+  type EmberRelay,
 } from "./redis-relay.ts";
+
+/** An empty Redis whose clients are each refused their first command, as one out of quota refuses all. */
+class RefusingRedis extends EventEmitter {
+  static clients: RefusingRedis[] = [];
+  #refused = false;
+
+  constructor() {
+    super();
+    RefusingRedis.clients.push(this);
+  }
+  async #answer<T>(answer: T): Promise<T> {
+    if (this.#refused) return answer;
+    this.#refused = true;
+    throw new Error("ERR max requests limit exceeded");
+  }
+  subscribe = () => this.#answer(1);
+  xrevrange = () => this.#answer([]);
+  time = () => this.#answer(["0", "0"]);
+  xread = () => this.#answer(null);
+  defineCommand(): void {}
+  disconnect(): void {}
+}
+
+/** A Redis that holds one stream, `ember:in`, and some keys. */
+class StreamingRedis extends EventEmitter {
+  static clients: StreamingRedis[] = [];
+  static keys = new Map<string, { value: string; until: number }>();
+  static entries: [id: string, fields: string[]][] = [];
+  static subscribe = vi.fn(async (_channel: string) => 1);
+
+  static empty(): void {
+    this.clients = [];
+    this.keys.clear();
+    this.entries = [];
+    this.subscribe.mockClear();
+  }
+
+  readonly options: { autoResubscribe?: boolean };
+
+  constructor(_url: string, options: { autoResubscribe?: boolean }) {
+    super();
+    this.options = options;
+    StreamingRedis.clients.push(this);
+  }
+  subscribe = (channel: string) => StreamingRedis.subscribe(channel);
+  time = async () => [String(Math.floor(Date.now() / 1_000)), "0"];
+  get = async (key: string) => {
+    const held = StreamingRedis.keys.get(key);
+    return held !== undefined && held.until > Date.now() ? held.value : null;
+  };
+  set = async (key: string, value: string, _ex: "EX", seconds: number) =>
+    void StreamingRedis.keys.set(key, { value, until: Date.now() + seconds * 1_000 });
+  publishStream = async (...args: string[]) => {
+    const seq = StreamingRedis.entries.length + 1;
+    StreamingRedis.entries.push([`${Date.now()}-${seq}`, ["s", String(seq), "p", args[5]!]]);
+  };
+  xrevrange = async () => StreamingRedis.entries.slice(-1);
+  xread = async (...args: [...unknown[], after: string]) => {
+    const newer = StreamingRedis.entries.filter(([id]) => compareStreamId(id, args.at(-1) as string) > 0);
+    return newer.length > 0 ? [["ember:in", newer]] : null;
+  };
+  defineCommand(): void {}
+  disconnect(): void {}
+}
+
+let redisClass: typeof RefusingRedis | typeof StreamingRedis = RefusingRedis;
+
+/** Has every client make a connection, its first or, once it has one, another in its place. */
+function connect(): void {
+  for (const client of redisClass.clients) client.emit("ready");
+}
+
+vi.mock("ioredis", () => ({
+  get Redis() {
+    return redisClass;
+  },
+}));
 
 describe("relay/protocol", () => {
   it("preserves multiple Set-Cookie headers across round-trip serialization", () => {
@@ -257,5 +338,146 @@ describe("relay/InMemoryRelay", () => {
       "rediss://fallback.upstash.io:6379",
     );
     expect(() => resolveRedisUrl({})).toThrow(/REDIS_URL \(or KV_URL\)/);
+  });
+});
+
+const ask = (relay: EmberRelay, reqId: string, type = "http.req") =>
+  relay.publishIn({ type, reqId, gatewayId: "gw-1" } as RelayInEnvelope);
+
+/** Runs a Daemon until it hears `last`, and answers all that it heard. */
+async function hearUntil(relay: EmberRelay, last: string, options?: ConsumeInOptions): Promise<string[]> {
+  const listening = new AbortController();
+  const heard: string[] = [];
+  const hear = (msg: RelayInEnvelope) => {
+    const { type, reqId } = msg as { type: string; reqId: string };
+    heard.push(type === "http.req" ? reqId : `${type} ${reqId}`);
+    if (heard.at(-1) === last) listening.abort();
+  };
+  const listened = relay.consumeIn(listening.signal, hear, options);
+  connect();
+  await listened;
+  return heard;
+}
+
+describe("relay/RedisRelay when Redis refuses it", () => {
+  const refusal = new Error("ERR max requests limit exceeded");
+  let refusals: MockInstance<typeof console.error>;
+
+  beforeEach(() => {
+    redisClass = StreamingRedis;
+    StreamingRedis.empty();
+    refusals = vi.spyOn(console, "error").mockImplementation(() => {});
+  });
+  afterEach(() => {
+    expect(refusals).toHaveBeenCalled();
+    refusals.mockRestore();
+  });
+
+  it("keeps trying to listen", async () => {
+    redisClass = RefusingRedis;
+    const relay = new RedisRelay("redis://redis.test");
+    const listening = new AbortController();
+    const heard: string[] = [];
+    const hear = (msg: RelayInEnvelope | ControlEnvelope) => void heard.push(msg.type);
+    const ready = Promise.all([
+      new Promise<void>((onReady) => void relay.consumeIn(listening.signal, hear, { onReady })),
+      new Promise<void>((onReady) => void relay.subscribeControl(listening.signal, hear, { onReady })),
+    ]);
+    connect();
+    await ready;
+
+    for (const client of RefusingRedis.clients) {
+      client.emit("message", "ps:ember:in", '1\t5-0\t{"type":"ws.heartbeat"}');
+      client.emit("message", "ember:control", '{"type":"host.started"}');
+    }
+    await vi.waitFor(() => expect(heard.sort()).toEqual(["host.started", "ws.heartbeat"]));
+    listening.abort();
+  });
+
+  it("hears what's asked between one try at listening and the next", async () => {
+    const relay = new RedisRelay("redis://redis.test");
+    await ask(relay, "asked of nobody");
+    StreamingRedis.subscribe.mockImplementationOnce(async () => {
+      await ask(relay, "1");
+      throw refusal;
+    });
+    expect(await hearUntil(relay, "1")).toEqual(["1"]);
+  });
+
+  it("listens on each connection once it's ready, and catches up on what it missed before", async () => {
+    const relay = new RedisRelay("redis://redis.test");
+    const listening = new AbortController();
+    const onReady = vi.fn();
+    const heard: string[] = [];
+    void relay.consumeIn(listening.signal, (msg) => void heard.push((msg as { reqId: string }).reqId), { onReady });
+    void relay.subscribeControl(listening.signal, () => {}, { onReady });
+    const { clients, subscribe } = StreamingRedis;
+    expect(clients.every((client) => client.options.autoResubscribe === false)).toBe(true);
+    await new Promise(setImmediate);
+    expect(subscribe).not.toHaveBeenCalled();
+    connect();
+    await vi.waitFor(() => expect(onReady).toHaveBeenCalledTimes(2));
+
+    await ask(relay, "1");
+    connect();
+    await vi.waitFor(() => expect(heard).toEqual(["1"]));
+
+    await ask(relay, "2");
+    subscribe.mockClear().mockRejectedValueOnce(refusal).mockRejectedValueOnce(refusal);
+    connect();
+    await vi.waitFor(() =>
+      expect(subscribe.mock.calls.flat().sort()).toEqual(["ember:control", "ember:control", "ps:ember:in", "ps:ember:in"]),
+    );
+    await vi.waitFor(() => expect(heard).toEqual(["1", "2"]));
+    expect(onReady).toHaveBeenCalledTimes(2);
+    listening.abort();
+  });
+});
+
+describe.each([
+  ["RedisRelay", () => new RedisRelay("redis://redis.test")],
+  ["InMemoryRelay", () => new InMemoryRelay()],
+])("relay/%s between one Daemon and the next", (_name, createRelay) => {
+  let relay: EmberRelay;
+
+  beforeEach(() => {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    redisClass = StreamingRedis;
+    StreamingRedis.empty();
+    relay = createRelay();
+  });
+  afterEach(() => void vi.useRealTimers());
+
+  it("has a Daemon read on from where the one before it stopped, and only that one", async () => {
+    await ask(relay, "asked of nobody");
+    const askThree = () => ["1", "2", "3"].forEach((reqId) => void ask(relay, reqId));
+    expect(await hearUntil(relay, "1", { leaseGen: 7, onReady: askThree })).toEqual(["1"]);
+    expect(await hearUntil(relay, "2", { leaseGen: 8 })).toEqual(["2"]);
+    expect(await hearUntil(relay, "4", { leaseGen: 10, onReady: () => void ask(relay, "4") })).toEqual(["4"]);
+  });
+
+  it("has a Daemon that starts long after the last one stopped hear only what's still waited for", async () => {
+    await hearUntil(relay, "1", { leaseGen: 7, onReady: () => void ask(relay, "1") });
+    await ask(relay, "given up on", "http.req.start");
+    vi.setSystemTime(Date.now() + 3_600_000);
+    await ask(relay, "2");
+    vi.setSystemTime(Date.now() + 5_000);
+    expect(await hearUntil(relay, "2", { leaseGen: 8 })).toEqual(["2"]);
+  });
+
+  it("has a Daemon hear all of an upload that's still coming, but nothing else as old", async () => {
+    await hearUntil(relay, "1", { leaseGen: 7, onReady: () => void ask(relay, "1") });
+    await ask(relay, "given up on");
+    await ask(relay, "slow", "http.req.start");
+    await ask(relay, "given up on", "http.req.start");
+    await ask(relay, "given up on", "http.req.end");
+    vi.setSystemTime(Date.now() + 30_000);
+    await ask(relay, "slow", "http.req.end");
+    expect(await hearUntil(relay, "http.req.end slow", { leaseGen: 8 })).toEqual([
+      "http.req.start slow",
+      "http.req.start given up on",
+      "http.req.abort given up on",
+      "http.req.end slow",
+    ]);
   });
 });

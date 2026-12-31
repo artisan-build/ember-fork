@@ -28,6 +28,11 @@ export function dedupKeyOf(streamKey: string, publishId: string): string {
   return `dedup:${streamKey}:${publishId}`;
 }
 
+/** Where the Daemon of a lease generation stopped reading a stream, for the next one to read on from. */
+export function leftOffKeyOf(streamKey: string, leaseGen: number): string {
+  return `left-off:${streamKey}:${leaseGen}`;
+}
+
 export type HeaderPair = readonly [name: string, value: string];
 
 export type RelayInEnvelope =
@@ -175,6 +180,12 @@ export type RelayOutEnvelope =
       readonly code: number;
       readonly reason: string;
       readonly wasClean: boolean;
+    }
+  | {
+      /** Sockets in a gateway's heartbeat that the Daemon doesn't hold: it missed a close or `host.started`. */
+      readonly type: "ws.unknown";
+      readonly leaseGen: number;
+      readonly socketIds: readonly string[];
     };
 
 export type ControlEnvelope = {

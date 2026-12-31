@@ -71,14 +71,14 @@ function messageIn(text: string): Message {
 
 /**
  * Sends `part` to `url` with an XMLHttpRequest, whose upload reports its progress, as fetch's can't,
- * telling `onSent` how many of its bytes have gone, and answers the response's status, text, and ETag.
+ * telling `onSent` how many of its bytes have gone, and answers the request once its response is in.
  */
 function sendPart(
   url: string,
   part: Blob,
   onSent: (bytes: number) => void,
   options?: Pick<DirectUploadTarget, "method" | "headers">,
-): Promise<{ status: number; text: string; etag: string | null }> {
+): Promise<XMLHttpRequest> {
   return new Promise((resolve, reject) => {
     const request = new XMLHttpRequest();
     request.open(options?.method ?? "PUT", url);
@@ -86,9 +86,7 @@ function sendPart(
       for (const [name, value] of Object.entries(options.headers)) request.setRequestHeader(name, value);
     }
     request.upload.addEventListener("progress", (event) => event.lengthComputable && onSent(event.loaded));
-    request.addEventListener("load", () =>
-      resolve({ status: request.status, text: request.responseText, etag: request.getResponseHeader?.("ETag") ?? null }),
-    );
+    request.addEventListener("load", () => resolve(request));
     request.addEventListener("error", () => reject(new UploadError(CONNECTION_LOST)));
     request.send(part);
   });
@@ -117,16 +115,19 @@ async function uploadDirect(
 ): Promise<Message> {
   let receipts: DirectUploadPartReceipt[] | undefined;
   if (direct.target) {
-    const { status, text } = await sendPart(direct.target.url, file, (bytes) => progress(bytes), direct.target);
-    if (status < 200 || status >= 300) throw refused(status, text);
+    const { status, responseText } = await sendPart(direct.target.url, file, (bytes) => progress(bytes), direct.target);
+    if (status < 200 || status >= 300) throw refused(status, responseText);
   } else if (direct.parts && direct.parts.length === parts) {
     receipts = [];
     for (let n = 1; n <= parts; n++) {
       const start = (n - 1) * partSize;
       const slice = n < parts ? file.slice(start, start + partSize) : file.slice(start);
       const target = direct.parts[n - 1]!;
-      const { status, text, etag } = await sendPart(target.url, slice, (bytes) => progress(start + bytes), target);
-      if (status < 200 || status >= 300 || !etag) throw refused(status, text);
+      const request = await sendPart(target.url, slice, (bytes) => progress(start + bytes), target);
+      const { status, responseText } = request;
+      // Only a file in parts needs these: a browser logs an error when asked for one its storage doesn't share.
+      const etag = status >= 200 && status < 300 ? request.getResponseHeader("ETag") : null;
+      if (!etag) throw refused(status, responseText);
       receipts.push({ partNumber: n, etag });
     }
   } else {
@@ -187,8 +188,8 @@ export async function uploadFile(roomId: RoomId, file: File, clientMessageId: st
   }
   await sendPreview(roomId, id, await preview);
   const start = (parts - 1) * partSize;
-  const { status, text } = await sendPart(uploadPartPath(roomId, id, parts), file.slice(start), (bytes) => progress(start + bytes));
-  if (status !== 201 && status !== 200) throw refused(status, text);
+  const { status, responseText } = await sendPart(uploadPartPath(roomId, id, parts), file.slice(start), (bytes) => progress(start + bytes));
+  if (status !== 201 && status !== 200) throw refused(status, responseText);
   progress(file.size);
-  return messageIn(text);
+  return messageIn(responseText);
 }

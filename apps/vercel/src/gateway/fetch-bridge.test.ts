@@ -1,5 +1,5 @@
-import { afterEach, describe, expect, it } from "vitest";
-import type { RelayInEnvelope } from "../relay/protocol.ts";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { RELAY_CHUNK_BYTES, type RelayInEnvelope } from "../relay/protocol.ts";
 import { InMemoryRelay } from "../relay/redis-relay.ts";
 import { handleFetchRequest } from "./fetch-bridge.ts";
 import { EmberHttpGateway } from "./http-gateway.ts";
@@ -287,7 +287,7 @@ describe("handleFetchRequest", () => {
     expect(await res.text()).toBe("456789");
   });
 
-  it("propagates stream reader.cancel() to Daemon as http.req.abort", async () => {
+  it.each(["cancels the body", "aborts the request"])("tells the Daemon, and logs no error, when a client that has gone %s", async (left) => {
     const relay = new InMemoryRelay();
     const gateway = new EmberHttpGateway({ relay });
     cleanups.push(() => gateway.close());
@@ -322,14 +322,21 @@ describe("handleFetchRequest", () => {
       });
     });
 
+    const client = new AbortController();
     const res = await handleFetchRequest(
       gateway,
-      new Request("https://chat.example.com/api/events"),
+      new Request("https://chat.example.com/api/events", { signal: client.signal }),
     );
     const reader = res.body!.getReader();
     const first = await reader.read();
     expect(Buffer.from(first.value!).toString("utf8")).toBe("data: open\n\n");
-    await reader.cancel();
+    if (left === "cancels the body") {
+      await reader.cancel();
+    } else {
+      client.abort();
+      // Vercel logs a body that errors as the Function's own error.
+      await expect(reader.read()).resolves.toEqual({ done: true, value: undefined });
+    }
 
     const abortEnv = await abortReceived;
     expect(abortEnv.type).toBe("http.req.abort");
@@ -378,6 +385,33 @@ describe("handleFetchRequest", () => {
 
     const res = await handleFetchRequest(gateway, req);
     expect(res.status).toBe(502);
+  });
+
+  it("has the Daemon drop an upload that breaks off partway", async () => {
+    const relay = new InMemoryRelay();
+    const gateway = new EmberHttpGateway({ relay });
+    cleanups.push(() => gateway.close());
+
+    const pieces = [new Uint8Array(RELAY_CHUNK_BYTES), new Uint8Array(RELAY_CHUNK_BYTES)];
+    const response = await handleFetchRequest(
+      gateway,
+      new Request("https://chat.example.com/api/account/logo", {
+        method: "PUT",
+        body: new ReadableStream<Uint8Array>({
+          async pull(controller) {
+            const piece = pieces.pop();
+            if (piece) return controller.enqueue(piece);
+            await vi.waitUntil(() => relay.publishedIn.some((msg) => msg.type === "http.req.chunk"));
+            controller.error(new Error("client stream reset"));
+          },
+        }),
+        duplex: "half",
+      } as RequestInit),
+    );
+
+    expect(response.status).toBe(503);
+    expect(relay.publishedIn.at(0)).toMatchObject({ type: "http.req.start" });
+    expect(relay.publishedIn.at(-1)).toMatchObject({ type: "http.req.abort" });
   });
 
   it("enforces maxBodyBytes and rejects oversized POST requests with 413", async () => {

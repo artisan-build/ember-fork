@@ -899,28 +899,18 @@ export async function createNodeHost(options: NodeHostOptions = {}): Promise<Nod
         return { timeoutMs: Math.max(0, deadline - Date.now()) };
       };
 
-      // Loop briefly because a settling DO or Worker waitUntil task can schedule follow-up work.
+      // Goes round again because a task can leave more work with a tracker that has already drained.
       while (!disposed) {
         const opts = remaining();
         if (opts !== undefined && opts.timeoutMs === 0) {
           return;
         }
-        const pendingBefore =
-          hostWaitUntilTracker.pendingCount + fallbackTracker.pendingCount;
         await Promise.all([
           hostWaitUntilTracker.drain(opts),
           fallbackTracker.drain(opts),
           ...activeNamespaces.map((ns) => ns.drainWaitUntil(opts)),
         ]);
-        const pendingAfter =
-          hostWaitUntilTracker.pendingCount + fallbackTracker.pendingCount;
-        if (pendingAfter === 0) {
-          return;
-        }
-        if (deadline !== undefined && Date.now() >= deadline) {
-          return;
-        }
-        if (pendingBefore === pendingAfter && deadline === undefined) {
+        if (hostWaitUntilTracker.pendingCount + fallbackTracker.pendingCount === 0) {
           return;
         }
       }

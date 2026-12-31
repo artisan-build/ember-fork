@@ -109,6 +109,8 @@ export class EmberVercelDaemon {
   readonly #activeRequests = new Map<string, ActiveHttpRequest>();
   readonly #activeSockets = new Map<string, ActiveWsBridge>();
   readonly #inFlight = new Set<Promise<void>>();
+  /** Settles once the next Daemon can read on from where this one stopped. */
+  #consuming: Promise<void> = Promise.resolve();
 
   #ready = false;
   #stopping = false;
@@ -160,11 +162,11 @@ export class EmberVercelDaemon {
     }
 
     await new Promise<void>((resolve, reject) => {
-      void this.#relay
-        .consumeIn(this.#consumeAbort.signal, (msg) => this.#onRelayIn(msg), {
-          onReady: resolve,
-        })
-        .then(resolve, reject);
+      this.#consuming = this.#relay.consumeIn(this.#consumeAbort.signal, (msg) => this.#onRelayIn(msg), {
+        leaseGen: lease.generation,
+        onReady: resolve,
+      });
+      this.#consuming.then(resolve, reject);
     });
 
     if (this.#stopping) {
@@ -200,40 +202,14 @@ export class EmberVercelDaemon {
     this.#shutdownPromise = (async () => {
       const leaseGen = this.#leaseManager.currentLease?.generation ?? 0;
 
-      // Abort active HTTP request/SSE streams and close active incoming body streams.
-      // Any response that already sent headers will publish a terminal `http.res.abort`
-      // so gateways immediately close SSE/chunked downloads instead of hanging.
-      const streamAbortPromises: Promise<void>[] = [];
-      for (const req of this.#activeRequests.values()) {
-        req.abort.abort();
-        if (req.bodyController && !req.bodyClosed) {
-          req.bodyClosed = true;
-          try {
-            req.bodyController.error(new Error("Daemon shutting down"));
-          } catch {
-            // Stream already closed.
-          }
-        }
-        if (req.headersSent && !req.streamEnded && !req.abortSent) {
-          const gen = req.leaseGen > 0 ? req.leaseGen : leaseGen;
-          if (gen > 0) {
-            req.abortSent = true;
-            streamAbortPromises.push(
-              this.#relay
-                .publishOut(req.gatewayId, {
-                  type: "http.res.abort",
-                  reqId: req.reqId,
-                  leaseGen: gen,
-                  reason: "daemon_shutdown",
-                })
-                .then(() => {})
-                .catch(() => {}),
-            );
-          }
-        }
-      }
+      // Break off HTTP requests still arriving and answers (SSE too) still being sent. A request that's
+      // all here but not yet answered still gets its answer, within the drain budget.
+      const brokenOff = [...this.#activeRequests.values()]
+        .filter((req) => !req.bodyClosed || req.headersSent)
+        .map((req) => this.#breakOff(req, leaseGen));
 
-      // Close active WebSockets cleanly: send 1012 to browsers and 1001 to DOs.
+      // Close active WebSockets cleanly: send 1012 to browsers and 1001 to DOs. Those not open yet
+      // are left for their gateways to ask the next Daemon for.
       const socketDrainPromises: Promise<void>[] = [];
       for (const entry of [...this.#activeSockets.values()]) {
         if (entry.sweepTimer !== null) {
@@ -242,7 +218,7 @@ export class EmberVercelDaemon {
         }
         entry.dropQueuedSends = true;
         this.#activeSockets.delete(entry.socketId);
-        if (!entry.serverClosed && leaseGen > 0) {
+        if (!entry.serverClosed && entry.handle !== null && leaseGen > 0) {
           entry.serverClosed = true;
           entry.sendChain = entry.sendChain
             .then(() =>
@@ -268,8 +244,9 @@ export class EmberVercelDaemon {
 
       // Wait for in-flight HTTP/WS handlers, stream aborts, and socket send chains within drain budget.
       const pendingWork = Promise.allSettled([
+        this.#consuming,
         ...this.#inFlight,
-        ...streamAbortPromises,
+        ...brokenOff,
         ...socketDrainPromises,
       ]);
       await Promise.race([
@@ -279,6 +256,7 @@ export class EmberVercelDaemon {
           timer.unref?.();
         }),
       ]);
+      for (const req of this.#activeRequests.values()) void this.#breakOff(req, leaseGen);
 
       // Drain this NodeHost's actual Worker + Durable Object waitUntil tasks BEFORE disposing
       // NodeHost and releasing the Turso lease so final emails/webhooks/DO KV writes commit.
@@ -290,6 +268,20 @@ export class EmberVercelDaemon {
     })();
 
     return this.#shutdownPromise;
+  }
+
+  /** Stops a request as this Daemon goes, with a last `http.res.abort` so that its gateway ends it rather than hang. */
+  async #breakOff(req: ActiveHttpRequest, leaseGen: number): Promise<void> {
+    req.abort.abort();
+    if (req.bodyController && !req.bodyClosed) {
+      req.bodyClosed = true;
+      try {
+        req.bodyController.error(new Error("Daemon shutting down"));
+      } catch {
+        // Stream already closed.
+      }
+    }
+    await this.#publishStreamAbort(req, req.leaseGen > 0 ? req.leaseGen : leaseGen, "daemon_shutdown");
   }
 
   #trackTask(task: Promise<void>): void {
@@ -383,7 +375,8 @@ export class EmberVercelDaemon {
         controllerRef = controller;
       },
       cancel() {
-        abort.abort();
+        // The Worker has read all it wants of the body, such as one that's too large, and still answers.
+        active.bodyClosed = true;
       },
     });
 
@@ -475,6 +468,22 @@ export class EmberVercelDaemon {
       } catch {
         // Ignore already-closed stream.
       }
+    }
+  }
+
+  /** Ends a streamed response. One whose end can't be sent is aborted instead, or its client would wait on. */
+  async #publishStreamEnd(active: ActiveHttpRequest, leaseGen: number, seq: number): Promise<void> {
+    active.streamEnded = true;
+    try {
+      await this.#relay.publishOut(active.gatewayId, {
+        type: "http.res.end",
+        reqId: active.reqId,
+        leaseGen,
+        seq,
+      });
+    } catch (error) {
+      active.streamEnded = false;
+      throw error;
     }
   }
 
@@ -703,13 +712,7 @@ export class EmberVercelDaemon {
           ...(body !== null && body.byteLength > 0 ? { bodyB64: body.toString("base64") } : {}),
         });
       } else {
-        active.streamEnded = true;
-        await this.#relay.publishOut(active.gatewayId, {
-          type: "http.res.end",
-          reqId: active.reqId,
-          leaseGen,
-          seq: nextSeq,
-        });
+        await this.#publishStreamEnd(active, leaseGen, nextSeq);
       }
     } catch (error) {
       if (error instanceof StaleLeaseError) {
@@ -805,13 +808,7 @@ export class EmberVercelDaemon {
         return;
       }
 
-      active.streamEnded = true;
-      await this.#relay.publishOut(active.gatewayId, {
-        type: "http.res.end",
-        reqId: active.reqId,
-        leaseGen,
-        seq: nextSeq,
-      });
+      await this.#publishStreamEnd(active, leaseGen, nextSeq);
     } finally {
       active.abort.signal.removeEventListener("abort", onAbort);
       reader.releaseLock();
@@ -819,6 +816,8 @@ export class EmberVercelDaemon {
   }
 
   #handleWsOpen(msg: Extract<RelayInEnvelope, { type: "ws.open" }>): void {
+    // A gateway asks again once this Daemon says it has started, which it may have heard the first time.
+    if (this.#activeSockets.has(msg.socketId)) return;
     const task = (async () => {
       const lease = this.#leaseManager.currentLease;
       if (lease === null || !this.#leaseManager.isHealthy || this.#stopping) {
@@ -950,31 +949,7 @@ export class EmberVercelDaemon {
           // Only terminate on real backlog; a single valid frame (e.g. a large ChatRoom
           // opening-history welcome) on an empty send queue must never be rejected.
           if (entry.queuedSendBytes > 0 && entry.queuedSendBytes + accountedBytes > this.#maxWsOutboundBytes) {
-            entry.serverClosed = true;
-            entry.dropQueuedSends = true;
-            if (entry.sweepTimer !== null) {
-              clearTimeout(entry.sweepTimer);
-              entry.sweepTimer = null;
-            }
-            this.#activeSockets.delete(entry.socketId);
-            try {
-              entry.handle?.terminate(1008, "outbound_buffer_overflow");
-            } catch {
-              // Ignore teardown errors.
-            }
-            entry.sendChain = entry.sendChain
-              .then(() =>
-                this.#relay.publishOut(entry.gatewayId, {
-                  type: "ws.close",
-                  socketId: entry.socketId,
-                  leaseGen: entry.leaseGen,
-                  code: 1008,
-                  reason: "outbound_buffer_overflow",
-                  wasClean: false,
-                }),
-              )
-              .then(() => {})
-              .catch(() => {});
+            this.#dropSocket(entry, 1008, "outbound_buffer_overflow");
             return;
           }
           entry.queuedSendBytes += accountedBytes;
@@ -990,7 +965,7 @@ export class EmberVercelDaemon {
               });
             })
             .then(() => {})
-            .catch(() => {})
+            .catch(() => this.#dropSocket(entry, 1012, "Service Restart"))
             .finally(() => {
               entry.queuedSendBytes = Math.max(0, entry.queuedSendBytes - accountedBytes);
             });
@@ -1064,6 +1039,31 @@ export class EmberVercelDaemon {
     this.#trackTask(task);
   }
 
+  /** Ends a socket that has missed a frame, or is about to, so its tab reconnects and catches up. */
+  #dropSocket(entry: ActiveWsBridge, code: number, reason: string): void {
+    if (entry.serverClosed || !this.#activeSockets.delete(entry.socketId)) return;
+    entry.serverClosed = true;
+    entry.dropQueuedSends = true;
+    try {
+      entry.handle?.terminate(code, reason);
+    } catch {
+      // Ignore teardown errors.
+    }
+    entry.sendChain = entry.sendChain
+      .then(() =>
+        this.#relay.publishOut(entry.gatewayId, {
+          type: "ws.close",
+          socketId: entry.socketId,
+          leaseGen: entry.leaseGen,
+          code,
+          reason,
+          wasClean: false,
+        }),
+      )
+      .then(() => {})
+      .catch(() => {});
+  }
+
   #handleWsFrame(msg: Extract<RelayInEnvelope, { type: "ws.frame" }>): void {
     const entry = this.#activeSockets.get(msg.socketId);
     if (!entry || !entry.handle) return;
@@ -1079,6 +1079,17 @@ export class EmberVercelDaemon {
   }
 
   #handleWsHeartbeat(msg: Extract<RelayInEnvelope, { type: "ws.heartbeat" }>): void {
+    const unknown = msg.socketIds.filter((socketId) => !this.#activeSockets.has(socketId));
+    const lease = this.#leaseManager.currentLease;
+    if (unknown.length > 0 && lease !== null) {
+      void this.#relay
+        .publishOut(msg.gatewayId, {
+          type: "ws.unknown",
+          leaseGen: lease.generation,
+          socketIds: unknown,
+        })
+        .catch(() => {});
+    }
     for (const socketId of msg.socketIds) {
       const entry = this.#activeSockets.get(socketId);
       if (!entry || !entry.handle || entry.serverClosed) continue;

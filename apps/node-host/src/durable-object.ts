@@ -83,6 +83,7 @@ interface DoIdEntry {
 }
 
 interface DoStorageHooks {
+  readonly isWaitingOnStateStore: () => boolean;
   readonly hasAlarm: () => boolean;
   readonly claimAlarm: (requireDue: boolean) => number | null;
   readonly completeClaimedAlarm: (generation: number) => void | Promise<void>;
@@ -762,6 +763,7 @@ export class NodeDurableObjectStorageImpl implements NodeDurableObjectStorage {
   #sqlStorage: NodeSyncSqlStorage | null | undefined = undefined;
   #unconfiguredSql: NodeSqlStorage | null = null;
   #stateStoreTail: Promise<void> | null = null;
+  #readerTail: Promise<void> | null = null;
   #disposed = false;
 
   constructor(options: StorageInternalOptions) {
@@ -787,6 +789,7 @@ export class NodeDurableObjectStorageImpl implements NodeDurableObjectStorage {
     }
 
     doStorageHooks.set(this, {
+      isWaitingOnStateStore: () => this.#stateStoreTail !== null || this.#readerTail !== null,
       hasAlarm: () => this.#hasAlarm(),
       claimAlarm: (requireDue) => this.#claimAlarm(requireDue),
       completeClaimedAlarm: (generation) => this.#completeClaimedAlarm(generation),
@@ -801,6 +804,32 @@ export class NodeDurableObjectStorageImpl implements NodeDurableObjectStorage {
     while (this.#stateStoreTail !== null) {
       await this.#stateStoreTail;
     }
+  }
+
+  /**
+   * Waits to read until the writes under way are done and whatever awaited them has carried on. Reads
+   * that wait go on one at a time, each after what the one before it led to, so that two calls already
+   * inside the object can't both read what one of them is about to write.
+   */
+  async #waitToRead(): Promise<void> {
+    const previous = this.#readerTail;
+    let letNextRead!: () => void;
+    const reader = new Promise<void>((resolve) => {
+      letNextRead = resolve;
+    });
+    this.#readerTail = reader;
+    await previous;
+    while (this.#stateStoreTail !== null) {
+      await this.#stateStoreTail;
+      await yieldMicrotasks();
+    }
+    nativeClock.setImmediate(() => {
+      if (this.#readerTail === reader) {
+        this.#readerTail = null;
+        this.#onOperation();
+      }
+      letNextRead();
+    });
   }
 
   async #withStateStoreLock<T>(work: () => T | Promise<T>): Promise<T> {
@@ -821,6 +850,8 @@ export class NodeDurableObjectStorageImpl implements NodeDurableObjectStorage {
     } finally {
       if (this.#stateStoreTail === next) {
         this.#stateStoreTail = null;
+        // Keeps the input gate closed until whatever awaited these writes has carried on.
+        this.#onOperation();
       }
       release();
     }
@@ -834,7 +865,7 @@ export class NodeDurableObjectStorageImpl implements NodeDurableObjectStorage {
   ): Promise<T | undefined | Map<string, T>> {
     this.#onOperation();
     if (this.#stateStoreTail !== null) {
-      await this.#waitForStateStore();
+      await this.#waitToRead();
     }
     if (typeof keyOrKeys === "string") {
       if (!this.#kv.has(keyOrKeys)) {
@@ -1025,7 +1056,7 @@ export class NodeDurableObjectStorageImpl implements NodeDurableObjectStorage {
     }
 
     if (this.#stateStoreTail !== null) {
-      await this.#waitForStateStore();
+      await this.#waitToRead();
     }
 
     // Apply all bounds in ascending UTF-8 bytewise space before reverse/limit.
@@ -1098,7 +1129,7 @@ export class NodeDurableObjectStorageImpl implements NodeDurableObjectStorage {
   async getAlarm(_options?: DurableObjectStorageOptions): Promise<number | null> {
     this.#onOperation();
     if (this.#stateStoreTail !== null) {
-      await this.#waitForStateStore();
+      await this.#waitToRead();
     }
     return this.#alarmTime;
   }
@@ -1645,14 +1676,19 @@ export class NodeDurableObjectStateImpl implements NodeDurableObjectState {
     if (held !== undefined && held.active && held.gen === this.#gateGen) {
       return false;
     }
-    return (this.#gatePending > 0 || this.#storageGateHeld) && !this.#disposed;
+    return (this.#gatePending > 0 || this.#isStorageInUse()) && !this.#disposed;
+  }
+
+  #isStorageInUse(): boolean {
+    return this.#storageGateHeld || getStorageHooks(this.#storage).isWaitingOnStateStore();
   }
 
   /**
    * Cloudflare's input gate keeps other calls out of an object while it awaits storage, so a
    * read-modify-write across `await storage.get()` and `storage.put()` can't interleave with
-   * another call. Storage here answers at once, so an operation closes the gate until the
-   * JavaScript it lets continue has run: the event loop's next turn.
+   * another call. An operation closes the gate until the JavaScript it lets continue has run: the
+   * event loop's next turn, since storage here answers at once. A state store that takes longer to
+   * write keeps the gate closed until it's done, which closes it for another turn.
    */
   #holdGateForStorage(): void {
     if (this.#storageGateHeld || this.#disposed) {
@@ -1665,8 +1701,10 @@ export class NodeDurableObjectStateImpl implements NodeDurableObjectState {
     });
   }
 
+  /** Waits for the gate to open, or for a reset, which turns away whoever was waiting at it. */
   async #waitForInputGate(): Promise<void> {
-    while (this.#isInputGateBlocked()) {
+    const gen = this.#gateGen;
+    while (this.#gateGen === gen && this.#isInputGateBlocked()) {
       await new Promise<void>((resolve) => {
         this.#gateWaiters.push(resolve);
       });
@@ -1684,7 +1722,7 @@ export class NodeDurableObjectStateImpl implements NodeDurableObjectState {
         release();
       }
     }
-    this.#releaseGateWaiters();
+    this.#wakeGateWaiters();
   }
 
   #closeSocketsWithoutWake(code: number, reason: string): void {
@@ -1757,15 +1795,15 @@ export class NodeDurableObjectStateImpl implements NodeDurableObjectState {
   }
 
   #releaseGateWaiters(): void {
-    if (
-      ((this.#gatePending !== 0 || this.#storageGateHeld) && !this.#disposed) ||
-      this.#gateWaiters.length === 0
-    ) {
+    if ((this.#gatePending !== 0 || this.#isStorageInUse()) && !this.#disposed) {
       return;
     }
-    const waiters = this.#gateWaiters.splice(0);
-    for (const resolve of waiters) {
-      resolve();
+    this.#wakeGateWaiters();
+  }
+
+  #wakeGateWaiters(): void {
+    for (const wake of this.#gateWaiters.splice(0)) {
+      wake();
     }
   }
 
@@ -2389,10 +2427,9 @@ function getNamespaceState(namespace: NodeDurableObjectNamespace<object, unknown
   return state;
 }
 
+/** Waits for the reset under way. Another can start before the caller goes on, so callers look again. */
 async function waitForNamespaceReset(state: NamespaceState): Promise<void> {
-  while (state.resetInFlight !== null) {
-    await state.resetInFlight.catch(() => {});
-  }
+  await state.resetInFlight?.catch(() => {});
 }
 
 function getOrCreateRecord(
@@ -2444,7 +2481,7 @@ function createStub<TInstance extends object>(
   ): Promise<Response> => {
     const request =
       isRequestInstance(input) && init === undefined ? input : new Request(input, init);
-    if (namespace.resetInFlight !== null) {
+    while (namespace.resetInFlight !== null) {
       await waitForNamespaceReset(namespace);
     }
     const record = getOrCreateRecord(namespace, hex, name);
@@ -2503,7 +2540,7 @@ function createStub<TInstance extends object>(
       if (wrapper === undefined) {
         wrapper = async (...args: unknown[]): Promise<unknown> => {
           const clonedArgs = args.map((arg) => cloneRpcValue(arg));
-          if (namespace.resetInFlight !== null) {
+          while (namespace.resetInFlight !== null) {
             await waitForNamespaceReset(namespace);
           }
           const record = getOrCreateRecord(namespace, hex, name);
@@ -2641,7 +2678,7 @@ export class NodeDurableObjectNamespace<
 
   async listIds(): Promise<NodeDurableObjectId[]> {
     const state = getNamespaceState(this);
-    if (state.resetInFlight !== null) {
+    while (state.resetInFlight !== null) {
       await waitForNamespaceReset(state);
     }
     const ids: NodeDurableObjectId[] = [];
@@ -2656,7 +2693,7 @@ export class NodeDurableObjectNamespace<
   async evictAll(options?: DurableObjectEvictionOptions): Promise<void> {
     const mode = parseEvictionMode(options);
     const state = getNamespaceState(this);
-    if (state.resetInFlight !== null) {
+    while (state.resetInFlight !== null) {
       await waitForNamespaceReset(state);
     }
     for (const record of state.records.values()) {
@@ -2739,7 +2776,7 @@ export async function runInDurableObject(
   if (typeof callback !== "function") {
     throw new TypeError("Failed to execute 'runInDurableObject': parameter 2 must be a function.");
   }
-  if (namespace.resetInFlight !== null) {
+  while (namespace.resetInFlight !== null) {
     await waitForNamespaceReset(namespace);
   }
   const record = getOrCreateRecord(namespace, hex, name);

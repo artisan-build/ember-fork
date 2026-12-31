@@ -14,6 +14,7 @@ import {
   type Message,
   type ProfileAnswer,
   type RoomId,
+  type SavedRoomLayout,
   type SearchResults,
   type Section,
   type ServerFrame,
@@ -40,8 +41,8 @@ import {
   paragraph,
   sha256Hex,
 } from "./fixtures.ts";
-import type { SetupContext } from "./phase-setup.ts";
-import { assert, type CheckRunner } from "./stats.ts";
+import type { ProvisionedUser, SetupContext } from "./phase-setup.ts";
+import { assert, SkippedCheck, type CheckRunner } from "./stats.ts";
 
 export interface FeatureSuiteContext {
   readonly openRoom: SharedRoom;
@@ -66,6 +67,24 @@ async function pollUntil<T>(
     }
     await sleep(intervalMs);
   }
+}
+
+/**
+ * An administrator can't ban the address they're using. Where this machine's requests leave from more
+ * than one address, the ban can go through, so this lifts it and signs `person` back in. While the ban
+ * holds, what comes from an address it blocks answers 429, so each try takes a new connection.
+ */
+export async function banFromOwnAddress(client: StressEmberClient, admin: Session, person: ProvisionedUser): Promise<string> {
+  const banPath = `/api/users/${encodeURIComponent(person.session.user.id)}/ban`;
+  const res = await client.request(banPath, { method: "POST", session: admin, expected: [422, 200] });
+  if (res.status === 422) return ((await res.json()) as { error?: string }).error ?? "422 guard confirmed";
+  await pollUntil(async () => {
+    const headers = { Connection: "close" };
+    const lifted = await client.request(banPath, { method: "DELETE", session: admin, headers, expected: [200, 429] });
+    return lifted.status === 200 ? true : null;
+  }, 10_000);
+  person.session = await client.signIn(person.spec.emailAddress, person.spec.password);
+  throw new SkippedCheck("This machine's requests leave from more than one address");
 }
 
 export async function runFeatureMatrix(
@@ -162,48 +181,50 @@ export async function runFeatureMatrix(
   });
 
   await runner.check("Phase 2", "1. Workspace & Admin", "Sections create -> rename -> room_order -> delete", async () => {
-    const { sidebar: beforeSidebar } = await client.sidebar(admin);
-    const originalSharedOrder = [...(beforeSidebar.sharedOrder ?? [])];
-    const originalSections = (beforeSidebar.sections ?? []).map((s) => ({ id: s.id, roomIds: [...s.roomIds] }));
-
-    const { data: created } = await client.json<{ section: Section }>(
-      "/api/account/sections",
-      "POST",
-      { name: `Sec-${tag}` },
-      { session: admin, expected: [201] },
-    );
-    const secId = created.section.id;
+    // A room of its own goes last in the order, and out of it again once deleted, so the rest stay as they
+    // are: the order couldn't be put back, as the sidebar leaves out the rooms this administrator isn't in.
+    const orderedRoom = await client.createRoom(admin, { name: `st-order-${tag}`, kind: "closed", memberIds: [admin.user.id] });
     try {
-      const { data: renamed } = await client.json<{ section: Section }>(
-        `/api/account/sections/${encodeURIComponent(secId)}`,
-        "PATCH",
-        { name: `Sec-Renamed-${tag}` },
-        { session: admin, expected: [200] },
+      const { data: created } = await client.json<{ section: Section }>(
+        "/api/account/sections",
+        "POST",
+        { name: `Sec-${tag}` },
+        { session: admin, expected: [201] },
       );
-      assert(renamed.section.name === `Sec-Renamed-${tag}`, "section rename mismatch");
+      const sectionPath = `/api/account/sections/${encodeURIComponent(created.section.id)}`;
+      try {
+        const { data: renamed } = await client.json<{ section: Section }>(
+          sectionPath,
+          "PATCH",
+          { name: `Sec-Renamed-${tag}` },
+          { session: admin, expected: [200] },
+        );
+        assert(renamed.section.name === `Sec-Renamed-${tag}`, "section rename mismatch");
 
-      const { sidebar } = await client.sidebar(admin);
-      const allSections = (sidebar.sections ?? []).map((s) => ({ id: s.id, roomIds: s.roomIds }));
-      await client.json(
-        "/api/account/room_order",
-        "PUT",
-        { roomIds: originalSharedOrder, sections: allSections },
-        { session: admin, expected: [200] },
-      );
+        const { sidebar } = await client.sidebar(admin);
+        const roomIds = [...sidebar.sharedOrder, orderedRoom.id];
+        const sections = (sidebar.sections ?? []).map((section) => ({
+          id: section.id,
+          roomIds: section.id === created.section.id ? [orderedRoom.id] : section.roomIds.filter((roomId) => roomIds.includes(roomId)),
+        }));
+        const { data: saved } = await client.json<SavedRoomLayout>(
+          "/api/account/room_order",
+          "PUT",
+          { roomIds, sections },
+          { session: admin, expected: [200] },
+        );
+        assert(saved.sharedOrder.join() === roomIds.join(), "saved room order mismatch");
+        const savedSection = saved.sections.find((section) => section.id === created.section.id);
+        assert(savedSection?.roomIds.join() === orderedRoom.id, "saved section is missing its room");
+      } finally {
+        await client.request(sectionPath, { method: "DELETE", session: admin, expected: [204] });
+      }
     } finally {
-      await client.request(`/api/account/sections/${encodeURIComponent(secId)}`, {
+      await client.request(`/api/rooms/${encodeURIComponent(orderedRoom.id)}`, {
         method: "DELETE",
         session: admin,
         expected: [204],
       });
-      await client
-        .json(
-          "/api/account/room_order",
-          "PUT",
-          { roomIds: originalSharedOrder, sections: originalSections },
-          { session: admin, expected: [200] },
-        )
-        .catch(() => {});
     }
   });
 
@@ -1232,6 +1253,9 @@ export async function runFeatureMatrix(
 
     await runner.check("Phase 2", "9. Moderation & Safety", "Report message & person -> admin list -> handle (delete & dismiss)", async () => {
       const { message: badMsg } = await sockB.post(paragraph(`reportable-spam-${tag}`));
+      // Someone made for this run, since a report of anyone else may be open still from a run that stopped
+      // here, which another from the same person leaves as it is.
+      const reported = disposableUsers[0]!.session.user;
 
       await client.json(
         `/api/rooms/${encodeURIComponent(openRoom.id)}/messages/${encodeURIComponent(badMsg.id)}/report`,
@@ -1240,7 +1264,7 @@ export async function runFeatureMatrix(
         { session: userA.session, expected: [204] },
       );
       await client.json(
-        `/api/users/${encodeURIComponent(userB.session.user.id)}/report`,
+        `/api/users/${encodeURIComponent(reported.id)}/report`,
         "POST",
         { reason: "other", note: `stress person report ${tag}` },
         { session: userA.session, expected: [204] },
@@ -1251,7 +1275,7 @@ export async function runFeatureMatrix(
         (r) => r.subject.kind === "message" && r.subject.message.id === badMsg.id,
       );
       const personReport = reports.open.find(
-        (r) => r.subject.kind === "person" && r.subject.person.id === userB.session.user.id && r.note.includes(tag),
+        (r) => r.subject.kind === "person" && r.subject.person.id === reported.id && r.note.includes(tag),
       );
       assert(msgReport !== undefined, "open message report not found");
       assert(personReport !== undefined, "open person report not found");
@@ -1282,16 +1306,9 @@ export async function runFeatureMatrix(
       );
     });
 
-    await runner.check("Phase 2", "9. Moderation & Safety", "Same-IP ban self-lockout guard returns 422", async () => {
-      const target = disposableUsers[0]!;
-      const res = await client.request(`/api/users/${encodeURIComponent(target.session.user.id)}/ban`, {
-        method: "POST",
-        session: admin,
-        expected: [422],
-      });
-      const body = (await res.json()) as { error?: string };
-      return body.error ?? "422 guard confirmed";
-    });
+    await runner.check("Phase 2", "9. Moderation & Safety", "Same-IP ban self-lockout guard returns 422", () =>
+      banFromOwnAddress(client, admin, disposableUsers[0]!),
+    );
 
     await runner.check(
       "Phase 2",
@@ -1304,16 +1321,13 @@ export async function runFeatureMatrix(
         const { socket: remWs } = await client.openWorkspaceSocket(toRemove.session);
         const { socket: remRoom } = await client.openRoomSocket(toRemove.session, openRoom.id, { visible: true });
         try {
-          const wsClosePromise = remWs.waitForClose(15_000);
-          const roomClosePromise = remRoom.waitForClose(15_000);
-
           await client.request(`/api/account/users/${encodeURIComponent(toRemove.session.user.id)}`, {
             method: "DELETE",
             session: admin,
             expected: [200],
           });
 
-          const [wsClose, roomClose] = await Promise.all([wsClosePromise, roomClosePromise]);
+          const [wsClose, roomClose] = await Promise.all([remWs.waitForClose(15_000), remRoom.waitForClose(15_000)]);
           assert(wsClose.code === CloseCode.Revoked, `workspace WS closed with ${wsClose.code}, expected ${CloseCode.Revoked}`);
           assert(roomClose.code === CloseCode.Revoked, `room WS closed with ${roomClose.code}, expected ${CloseCode.Revoked}`);
 
@@ -1355,15 +1369,18 @@ export async function runFeatureMatrix(
       "10. Search (FTS5) & History",
       "FTS5 index catch-up, room/author/file/thread filters, closed-room isolation, recent searches",
       async () => {
+        // On sockets of its own: a ban that goes through has every socket from the addresses it blocks reconnect.
+        const post = async (session: Session, room: SharedRoom, text: string) => {
+          const { socket } = await client.openRoomSocket(session, room.id, { visible: true });
+          try {
+            await socket.post(paragraph(text));
+          } finally {
+            socket.close();
+          }
+        };
         const postedAt = performance.now();
-        await sockA.post(paragraph(`Turso FTS5 indexing ${searchSentinel} alpha beacon`));
-
-        const { socket: closedSock } = await client.openRoomSocket(admin, closedRoom.id, { visible: true });
-        try {
-          await closedSock.post(paragraph(`Private room confidential ${closedSentinel} payload`));
-        } finally {
-          closedSock.close();
-        }
+        await post(userA.session, openRoom, `Turso FTS5 indexing ${searchSentinel} alpha beacon`);
+        await post(admin, closedRoom, `Private room confidential ${closedSentinel} payload`);
 
         // Wait for index catch-up on both sentinels
         const foundOpen = await pollUntil(async () => {

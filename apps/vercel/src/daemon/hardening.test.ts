@@ -1,4 +1,5 @@
 import http from "node:http";
+import type { AddressInfo } from "node:net";
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -11,12 +12,12 @@ import {
   type NodeDurableObjectState,
   type WorkerModule,
 } from "@ember/node-host";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { createSdkBlobBackend, type VercelBlobBackend } from "../blob/file-store.ts";
 import { EmberHttpGateway } from "../gateway/http-gateway.ts";
 import { EmberWsGateway, LOCAL_PING_PAYLOAD, LOCAL_PONG_PAYLOAD } from "../gateway/ws-gateway.ts";
 import { InMemoryRelay } from "../relay/redis-relay.ts";
-import type { RelayOutEnvelope } from "../relay/protocol.ts";
+import { RELAY_CHUNK_BYTES, type RelayOutEnvelope } from "../relay/protocol.ts";
 import { LeaseManager } from "../turso/lease.ts";
 import { EmberVercelDaemon } from "./host.ts";
 import {
@@ -39,6 +40,14 @@ afterEach(async () => {
     }
   }
 });
+
+async function findFreePort(): Promise<number> {
+  const server = http.createServer();
+  await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+  const { port } = server.address() as AddressInfo;
+  await new Promise<void>((resolve) => server.close(() => resolve()));
+  return port;
+}
 
 describe("EmberVercelDaemon & runtime hardening", () => {
   it("preserves EMBER_MODELS_URL='' opt-out and refuses to start without Blob credentials", async () => {
@@ -91,6 +100,62 @@ describe("EmberVercelDaemon & runtime hardening", () => {
         },
       }),
     ).rejects.toThrow(/Missing required Blob credentials/i);
+  });
+
+  it("passes its health check while it waits for the lease, until starting takes too long", async () => {
+    const tmpDir = mkdtempSync(path.join(os.tmpdir(), "ember-vercel-starting-"));
+    cleanups.push(() => rmSync(tmpDir, { recursive: true, force: true }));
+    const dbUrl = pathToFileURL(path.join(tmpDir, "main.db")).href;
+    const lastClient = createClient({ url: dbUrl });
+    cleanups.push(() => lastClient.close());
+    const lastDeployment = new LeaseManager({
+      client: lastClient,
+      holder: "last-deployment",
+      ttlMs: 30_000,
+      renewIntervalMs: 60_000,
+    });
+    await lastDeployment.start();
+
+    class EmptyDo {}
+    const healthPort = await findFreePort();
+    const starting = startDaemonProcess({
+      workerModule: {
+        default: { fetch: () => new Response("ok") },
+        ChatRoom: EmptyDo as unknown as WorkerModule["ChatRoom"],
+        Workspace: EmptyDo as unknown as WorkerModule["Workspace"],
+        SearchIndex: EmptyDo as unknown as WorkerModule["SearchIndex"],
+        PasswordHasher: EmptyDo as unknown as WorkerModule["PasswordHasher"],
+        Unfurler: EmptyDo as unknown as WorkerModule["Unfurler"],
+        AppConnector: EmptyDo as unknown as WorkerModule["AppConnector"],
+        OutsideAi: EmptyDo as unknown as WorkerModule["OutsideAi"],
+      },
+      migrations: [],
+      searchMigrations: [],
+      healthPort,
+      startupLimitMs: 500,
+      webDistDir: tmpDir,
+      attachSignalHandlers: false,
+      createDbClient: (cfg) => createClient(cfg),
+      createRelay: () => new InMemoryRelay(),
+      createBlobBackend: () => ({}) as VercelBlobBackend,
+      env: {
+        TURSO_DATABASE_URL: dbUrl,
+        REDIS_URL: "redis://localhost:6379",
+        SESSION_SECRET: "session-secret-test",
+      },
+    });
+    const readHealth = async () => {
+      const res = await fetch(`http://127.0.0.1:${healthPort}/health`);
+      return { status: res.status, ok: ((await res.json()) as { ok: boolean }).ok };
+    };
+
+    expect(await readHealth()).toEqual({ status: 200, ok: false });
+    await expect.poll(readHealth, { timeout: 5_000 }).toEqual({ status: 503, ok: false });
+
+    await lastDeployment.shutdown();
+    const daemon = await starting;
+    expect(await readHealth()).toEqual({ status: 200, ok: true });
+    await daemon.shutdown("test_done");
   });
 
   it("handles TRACE/TRACK 405 cleanly, aborts active SSE streams on shutdown, drains host waitUntil, and refreshes DO autoResponseTimestamp via ws.heartbeat", async () => {
@@ -852,5 +917,314 @@ describe("EmberVercelDaemon & runtime hardening", () => {
     expect(observedSecrets[0]).toMatch(/^[0-9a-f]{64}$/);
     expect(observedSecrets[1]).toBe(observedSecrets[0]);
     expect(store.has(SESSION_SECRET_BLOB_KEY)).toBe(true);
+  });
+});
+
+describe("EmberVercelDaemon behind its gateways", () => {
+  class EmptyDo {
+    fetch(): Response {
+      return new Response("ok");
+    }
+  }
+
+  /** A room whose socket sends back whatever it's sent. */
+  class EchoRoom {
+    readonly #ctx: NodeDurableObjectState;
+    constructor(ctx: NodeDurableObjectState) {
+      this.#ctx = ctx;
+      ctx.setWebSocketAutoResponse(
+        new NodeWebSocketRequestResponsePair(LOCAL_PING_PAYLOAD, LOCAL_PONG_PAYLOAD),
+      );
+    }
+    fetch(): Response {
+      const pair = new WebSocketPair();
+      this.#ctx.acceptWebSocket(pair[1]);
+      return new Response(null, { status: 101, webSocket: pair[0] } as ResponseInit);
+    }
+    webSocketMessage(ws: { send(data: string): void }, message: string): void {
+      ws.send(message);
+    }
+  }
+
+  const intoTheRoom: WorkerModule["default"]["fetch"] = (request, env) =>
+    env.CHAT_ROOM.getByName("room").fetch(request);
+
+  /** A Daemon that runs `fetch` as its Worker, on a lease of its own in the database at `leaseUrl`. */
+  async function startDaemon(
+    relay: InMemoryRelay,
+    fetch: WorkerModule["default"]["fetch"],
+    { leaseUrl = "file::memory:", drainTimeoutMs = 200 } = {},
+  ): Promise<EmberVercelDaemon> {
+    const client = createClient({ url: leaseUrl });
+    const leaseManager = new LeaseManager({ client, holder: `daemon-${cleanups.length}` });
+    await leaseManager.start();
+    const other = EmptyDo as unknown as WorkerModule["Workspace"];
+    const host = await createNodeHost({
+      autoMigrate: false,
+      workerModule: {
+        default: { fetch },
+        ChatRoom: EchoRoom as unknown as WorkerModule["ChatRoom"],
+        Workspace: other,
+        SearchIndex: other,
+        PasswordHasher: other,
+        Unfurler: other,
+        AppConnector: other,
+        OutsideAi: other,
+      },
+    });
+    const daemon = new EmberVercelDaemon({ host, relay, leaseManager, drainTimeoutMs });
+    cleanups.push(async () => {
+      await daemon.shutdown();
+      client.close();
+    });
+    await daemon.start();
+    return daemon;
+  }
+
+  /** Serves the gateways, which quickly give up on a Daemon that says nothing, and answers their address. */
+  async function startGateways(relay: InMemoryRelay): Promise<string> {
+    const httpGateway = new EmberHttpGateway({ relay, requestTimeoutMs: 1_000, defaultProto: "http" });
+    const wsGateway = new EmberWsGateway({
+      relay,
+      heartbeatFlushMs: 50,
+      failoverStaggerMinMs: 0,
+      failoverStaggerMaxMs: 20,
+      defaultProto: "http",
+    });
+    const server = http.createServer((req, res) => void httpGateway.handleRequest(req, res));
+    wsGateway.attachToServer(server);
+    await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+    cleanups.push(async () => {
+      await httpGateway.close();
+      await wsGateway.close();
+      server.closeAllConnections();
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+    });
+    return `127.0.0.1:${(server.address() as AddressInfo).port}`;
+  }
+
+  /** The address of a lease that one Daemon after another can hold. */
+  function sharedLease(): string {
+    const tmpDir = mkdtempSync(path.join(os.tmpdir(), "ember-vercel-lease-"));
+    cleanups.push(() => rmSync(tmpDir, { recursive: true, force: true }));
+    return pathToFileURL(path.join(tmpDir, "lease.db")).href;
+  }
+
+  async function save(address: string): Promise<string> {
+    const response = await fetch(`http://${address}/api/profile`, { method: "PUT", body: "{}" });
+    return `${response.status} ${await response.text()}`;
+  }
+
+  async function openSocket(address: string): Promise<{ ws: WebSocket; closed: Promise<number> }> {
+    const ws = new WebSocket(`ws://${address}/api/rooms/room/socket`);
+    const closed = new Promise<number>((resolve) => ws.once("close", resolve));
+    await new Promise<void>((resolve) => ws.once("open", resolve));
+    return { ws, closed };
+  }
+
+  /** An answer whose end never comes. */
+  const endlessDownload = () =>
+    new Response(new ReadableStream({ start: (body) => body.enqueue(new Uint8Array(RELAY_CHUNK_BYTES * 2)) }));
+
+  const asksToOpen = (relay: InMemoryRelay) => relay.publishedIn.filter((msg) => msg.type === "ws.open").length;
+
+  /** Fails the first message to a gateway that `isIt` picks, as Redis does one it won't take. */
+  function refuseOnce(relay: InMemoryRelay, isIt: (msg: RelayOutEnvelope) => boolean): void {
+    const publishOut = relay.publishOut.bind(relay);
+    let refused = false;
+    relay.publishOut = async (gatewayId, msg) => {
+      if (!refused && isIt(msg)) {
+        refused = true;
+        throw new Error("ERR refused");
+      }
+      return await publishOut(gatewayId, msg);
+    };
+  }
+
+  it("answers a request whose body the Worker stops reading, as it does one that's too large", async () => {
+    const relay = new InMemoryRelay();
+    await startDaemon(relay, async (request) => {
+      const reader = request.body!.getReader();
+      await reader.read();
+      reader.cancel().catch(() => {});
+      return new Response("Too large", { status: 413 });
+    });
+    const address = await startGateways(relay);
+
+    const response = await fetch(`http://${address}/api/session`, {
+      method: "POST",
+      body: Buffer.alloc(RELAY_CHUNK_BYTES * 3),
+    });
+    expect(response.status).toBe(413);
+    expect(await response.text()).toBe("Too large");
+  });
+
+  it("cuts off a download whose end can't be sent, rather than leave it open", async () => {
+    const relay = new InMemoryRelay();
+    await startDaemon(relay, () => new Response(new Uint8Array(RELAY_CHUNK_BYTES * 2)));
+    const address = await startGateways(relay);
+
+    refuseOnce(relay, (msg) => msg.type === "http.res.end");
+    const cutOff = await fetch(`http://${address}/file`);
+    await expect(cutOff.arrayBuffer()).rejects.toThrow();
+    const whole = await fetch(`http://${address}/file`);
+    expect((await whole.arrayBuffer()).byteLength).toBe(RELAY_CHUNK_BYTES * 2);
+  });
+
+  it("ends a socket that misses a frame, so its tab comes back for it", async () => {
+    const relay = new InMemoryRelay();
+    const daemon = await startDaemon(relay, intoTheRoom);
+    const { ws, closed } = await openSocket(await startGateways(relay));
+
+    refuseOnce(relay, (msg) => msg.type === "ws.frame" && msg.data === "lost");
+    ws.send("lost");
+    expect(await closed).toBe(1012);
+    expect(daemon.activeSocketCount).toBe(0);
+  });
+
+  it("has tabs reconnect when its gateway heard neither the last Daemon go nor this one start", async () => {
+    const relay = new InMemoryRelay();
+    const leaseUrl = sharedLease();
+    const last = await startDaemon(relay, intoTheRoom, { leaseUrl });
+    const address = await startGateways(relay);
+    const before = await openSocket(address);
+
+    const publishOut = relay.publishOut.bind(relay);
+    relay.publishOut = async (gatewayId, msg) =>
+      msg.type === "ws.close" ? "unheard" : await publishOut(gatewayId, msg);
+    relay.publishControl = async () => {};
+    await last.shutdown();
+    await startDaemon(relay, intoTheRoom, { leaseUrl });
+    const after = await openSocket(address);
+
+    before.ws.send(LOCAL_PING_PAYLOAD);
+    after.ws.send(LOCAL_PING_PAYLOAD);
+    expect(await before.closed).toBe(1012);
+    await new Promise((resolve) => setTimeout(resolve, 100));
+    expect(after.ws.readyState).toBe(WebSocket.OPEN);
+  });
+
+  it("opens a socket asked for after the last Daemon stopped listening and before this one began", async () => {
+    const relay = new InMemoryRelay();
+    const socket = openSocket(await startGateways(relay));
+    await vi.waitFor(() => expect(asksToOpen(relay)).toBe(1));
+
+    const daemon = await startDaemon(relay, intoTheRoom);
+    await socket;
+    expect(daemon.activeSocketCount).toBe(1);
+  });
+
+  it("opens a socket once, though its gateway asks again on hearing that this Daemon has started", async () => {
+    const relay = new InMemoryRelay();
+    const address = await startGateways(relay);
+    let socket: ReturnType<typeof openSocket> | undefined;
+    let opened = 0;
+    const publishControl = relay.publishControl.bind(relay);
+    relay.publishControl = async (msg) => {
+      socket = openSocket(address);
+      await vi.waitFor(() => expect(opened).toBe(1));
+      await publishControl(msg);
+      await vi.waitFor(() => expect(asksToOpen(relay)).toBe(2));
+    };
+    await startDaemon(relay, async (request, env) => {
+      opened++;
+      await vi.waitFor(() => expect(asksToOpen(relay)).toBe(2));
+      return await intoTheRoom(request, env);
+    });
+    await socket;
+    expect(opened).toBe(1);
+  });
+
+  it("opens a socket that the last Daemon was opening as it stopped", async () => {
+    const relay = new InMemoryRelay();
+    const leaseUrl = sharedLease();
+    let asked = 0;
+    const last = await startDaemon(
+      relay,
+      async (request, env) => {
+        asked++;
+        await vi.waitFor(() => expect(last.isHealthy).toBe(false));
+        return await intoTheRoom(request, env);
+      },
+      { leaseUrl },
+    );
+    const socket = openSocket(await startGateways(relay));
+    await vi.waitFor(() => expect(asked).toBe(1));
+    await last.shutdown();
+
+    await startDaemon(relay, intoTheRoom, { leaseUrl });
+    const { ws } = await socket;
+    await new Promise((resolve) => setTimeout(resolve, 100));
+    expect(ws.readyState).toBe(WebSocket.OPEN);
+  });
+
+  it("makes a change asked for after the last Daemon stopped and before this one began, and no other", async () => {
+    const relay = new InMemoryRelay();
+    const leaseUrl = sharedLease();
+    const last = await startDaemon(relay, () => new Response("by the last"), { leaseUrl });
+    const address = await startGateways(relay);
+    expect(await save(address)).toBe("200 by the last");
+    await last.shutdown();
+    const saving = save(address);
+    await vi.waitFor(() => expect(relay.publishedIn).toHaveLength(2));
+
+    let changes = 0;
+    await startDaemon(relay, () => new Response(`by the next, ${++changes}`), { leaseUrl });
+    expect(await saving).toBe("200 by the next, 1");
+    expect(await save(address)).toBe("200 by the next, 2");
+  });
+
+  it("answers for a change it was making as it stopped", async () => {
+    const relay = new InMemoryRelay();
+    let making = false;
+    const daemon = await startDaemon(relay, async () => {
+      making = true;
+      await vi.waitFor(() => expect(daemon.isHealthy).toBe(false));
+      return new Response("made");
+    });
+    const saving = save(await startGateways(relay));
+    await vi.waitFor(() => expect(making).toBe(true));
+    await daemon.shutdown();
+    expect(await saving).toBe("200 made");
+  });
+
+  it("breaks off uploads and downloads under way as it stops, rather than wait for them", async () => {
+    const relay = new InMemoryRelay();
+    const daemon = await startDaemon(
+      relay,
+      async (request) => (request.body ? new Response(await request.text()) : endlessDownload()),
+      { drainTimeoutMs: 60_000 },
+    );
+    const address = await startGateways(relay);
+
+    const upload = http.request(`http://${address}/file`, { method: "PUT" });
+    const answered = new Promise<number>((resolve) => upload.once("response", (res) => resolve(res.statusCode!)));
+    upload.write(Buffer.alloc(RELAY_CHUNK_BYTES * 2));
+    await vi.waitFor(() => expect(relay.publishedIn.some((msg) => msg.type === "http.req.chunk")).toBe(true));
+    const download = await fetch(`http://${address}/file`);
+    await daemon.shutdown();
+
+    expect(await answered).toBe(502);
+    await expect(download.arrayBuffer()).rejects.toThrow();
+    upload.destroy();
+  });
+
+  it("breaks off what it still hasn't answered when it runs out of time to stop", async () => {
+    const relay = new InMemoryRelay();
+    let begun = 0;
+    const daemon = await startDaemon(relay, async (request) => {
+      begun++;
+      if (request.method === "PUT") return await new Promise<never>(() => {});
+      await vi.waitFor(() => expect(daemon.isHealthy).toBe(false));
+      return endlessDownload();
+    });
+    const address = await startGateways(relay);
+    const saving = save(address);
+    const download = fetch(`http://${address}/file`);
+    await vi.waitFor(() => expect(begun).toBe(2));
+    await daemon.shutdown();
+
+    expect(await saving).toMatch(/^502 /);
+    await expect((await download).arrayBuffer()).rejects.toThrow();
   });
 });

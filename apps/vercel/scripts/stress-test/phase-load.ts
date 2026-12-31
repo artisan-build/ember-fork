@@ -5,6 +5,7 @@ import type { RoomSocket, StressEmberClient, WorkspaceSocket } from "./client.ts
 import { createPatternBuffer, createSolidPng, paragraph, sha256Hex } from "./fixtures.ts";
 import { openLiveBrowserObserver, type LiveBrowserObserver } from "./phase-browser.ts";
 import type { SetupContext } from "./phase-setup.ts";
+import { runPool, settleAll } from "./pool.ts";
 import {
   assert,
   roundMs,
@@ -93,29 +94,6 @@ async function waitForCondition(predicate: () => boolean, timeoutMs: number, pol
   return predicate();
 }
 
-async function runPool<T, R>(
-  items: readonly T[],
-  concurrency: number,
-  worker: (item: T, index: number) => Promise<R>,
-  laneStaggerMs = 0,
-): Promise<R[]> {
-  const results = new Array<R>(items.length);
-  let next = 0;
-  async function lane(laneIndex: number): Promise<void> {
-    if (laneStaggerMs > 0 && laneIndex > 0) {
-      await sleep(laneIndex * laneStaggerMs);
-    }
-    while (next < items.length) {
-      const idx = next++;
-      results[idx] = await worker(items[idx]!, idx);
-    }
-  }
-  await Promise.all(
-    Array.from({ length: Math.min(concurrency, items.length) }, (_, laneIndex) => lane(laneIndex)),
-  );
-  return results;
-}
-
 export async function runLoadPhase(
   client: StressEmberClient,
   runner: CheckRunner,
@@ -166,7 +144,7 @@ export async function runLoadPhase(
           pending.push(
             (async () => {
               if (delayMs > 0) await sleep(delayMs);
-              await Promise.all([
+              await settleAll([
                 client.openWorkspaceSocket(user.session, 30_000).then((wsRes) => {
                   openLatencies.push(wsRes.openMs);
                   workspaceSockets.push(wsRes.socket);
@@ -185,7 +163,7 @@ export async function runLoadPhase(
             })(),
           );
         }
-        await Promise.all(pending);
+        await settleAll(pending);
         assert(
           roomSockets.length === userCount && workspaceSockets.length === userCount,
           `opened ${roomSockets.length}/${userCount} room and ${workspaceSockets.length}/${userCount} workspace sockets`,
@@ -281,7 +259,7 @@ export async function runLoadPhase(
           const listeners = Math.max(0, members.length - 1);
           expectedDeliveries += listeners;
 
-          const cid = `load-fanout-${tag}-${i}-${randomUUID().slice(0, 8)}`;
+          const cid = randomUUID();
           sentAt.set(cid, {
             at: performance.now(),
             senderUserId: sender.session.user.id,
