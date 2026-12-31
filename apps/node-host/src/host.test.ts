@@ -2298,4 +2298,41 @@ describe("createNodeHost", () => {
     activeHosts.delete(host);
     await host.dispose();
   });
+
+  it("drains the work that a task outside the host leaves to its Worker", async () => {
+    const { waitUntil } = await import("./runtime-shim.ts");
+    let finished = false;
+    class EmptyDo {
+      fetch(): Response {
+        return new Response("ok");
+      }
+    }
+    const mod: WorkerModule = {
+      default: {
+        async fetch() {
+          waitUntil(
+            sleep(10).then(() => {
+              finished = true;
+            }),
+          );
+          return new Response("accepted");
+        },
+      },
+      ChatRoom: EmptyDo as unknown as WorkerModule["ChatRoom"],
+      Workspace: EmptyDo as unknown as WorkerModule["Workspace"],
+      SearchIndex: EmptyDo as unknown as WorkerModule["SearchIndex"],
+      PasswordHasher: EmptyDo as unknown as WorkerModule["PasswordHasher"],
+      Unfurler: EmptyDo as unknown as WorkerModule["Unfurler"],
+      AppConnector: EmptyDo as unknown as WorkerModule["AppConnector"],
+      OutsideAi: EmptyDo as unknown as WorkerModule["OutsideAi"],
+    };
+    const host = await trackHost(await createNodeHost({ workerModule: mod, autoMigrate: false }));
+
+    waitUntil(sleep(10).then(() => host.fetch("http://127.0.0.1/")));
+    await host.drainWaitUntil();
+    expect(finished).toBe(true);
+
+    activeHosts.delete(host);
+    await host.dispose();
+  });
 });
