@@ -1701,8 +1701,10 @@ export class NodeDurableObjectStateImpl implements NodeDurableObjectState {
     });
   }
 
+  /** Waits for the gate to open, or for a reset, which turns away whoever was waiting at it. */
   async #waitForInputGate(): Promise<void> {
-    while (this.#isInputGateBlocked()) {
+    const gen = this.#gateGen;
+    while (this.#gateGen === gen && this.#isInputGateBlocked()) {
       await new Promise<void>((resolve) => {
         this.#gateWaiters.push(resolve);
       });
@@ -1720,7 +1722,7 @@ export class NodeDurableObjectStateImpl implements NodeDurableObjectState {
         release();
       }
     }
-    this.#releaseGateWaiters();
+    this.#wakeGateWaiters();
   }
 
   #closeSocketsWithoutWake(code: number, reason: string): void {
@@ -1793,15 +1795,15 @@ export class NodeDurableObjectStateImpl implements NodeDurableObjectState {
   }
 
   #releaseGateWaiters(): void {
-    if (
-      ((this.#gatePending !== 0 || this.#isStorageInUse()) && !this.#disposed) ||
-      this.#gateWaiters.length === 0
-    ) {
+    if ((this.#gatePending !== 0 || this.#isStorageInUse()) && !this.#disposed) {
       return;
     }
-    const waiters = this.#gateWaiters.splice(0);
-    for (const resolve of waiters) {
-      resolve();
+    this.#wakeGateWaiters();
+  }
+
+  #wakeGateWaiters(): void {
+    for (const wake of this.#gateWaiters.splice(0)) {
+      wake();
     }
   }
 

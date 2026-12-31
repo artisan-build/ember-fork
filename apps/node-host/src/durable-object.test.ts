@@ -63,11 +63,13 @@ function createDeferred<T = void>(): Deferred<T> {
   return { promise, resolve, reject };
 }
 
+const aMoment = () => new Promise<void>((resolve) => setTimeout(resolve, 5));
+
 /** A state store whose writes each take a moment, as a database across the network's do. */
-function createSlowStateStore(writeMs = 5): DurableObjectStateStore {
+function createSlowStateStore(untilAnswered: () => Promise<void> = aMoment): DurableObjectStateStore {
   const backing = createSqliteDoStateStore(":memory:");
   const slowly = async (write: () => void | Promise<void>): Promise<void> => {
-    await new Promise((resolve) => setTimeout(resolve, writeMs));
+    await untilAnswered();
     await write();
   };
   return {
@@ -1636,6 +1638,30 @@ describe("blockConcurrencyWhile & ctx.waitUntil", () => {
     const counts = await Promise.all([stub.bump(), stub.bump(), stub.peek(), stub.bump(), stub.bump()]);
     expect(counts).toEqual([1, 2, false, 3, 4]);
     expect(await runInDurableObject(stub, (_inst, state) => state.storage.get("count"))).toBe(4);
+  });
+
+  it("turns away the calls waiting for a write when the object resets, however long the write takes", async () => {
+    const written = createDeferred();
+    class SavingDO extends DurableObject<unknown> {
+      async save(): Promise<void> {
+        setTimeout(() => this.ctx.abort("reset mid-write"), 5);
+        await this.ctx.storage.put("saved", true);
+      }
+      ping(): string {
+        return "pong";
+      }
+    }
+
+    const ns = createTrackedNamespace({ name: "STUCK_STORAGE_NS", ctor: SavingDO, getEnv: () => ({}) });
+    setNamespaceStateStore(ns, createSlowStateStore(() => written.promise));
+    const stub = ns.getByName("s1");
+
+    const save = stub.save();
+    await expect(stub.ping()).rejects.toThrow(/aborted: reset mid-write/);
+
+    written.resolve();
+    await save;
+    expect(await stub.ping()).toBe("pong");
   });
 
   it("never splits the storage reads and writes of calls already under way when writes take a moment", async () => {
