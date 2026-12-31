@@ -68,8 +68,10 @@ type InListener = (msg: RelayInEnvelope, streamId: string) => Promise<void> | vo
  */
 function hearAwaited(onMessage: InListener): InListener {
   return (msg, streamId) => {
-    // The rest of an upload may still be coming, however long ago its start reached Redis.
-    const heardAt = msg.type === "http.req.start" ? Number.parseInt(streamId, 10) : Date.now();
+    const reachedRedisAt = Number.parseInt(streamId, 10);
+    // The rest of an upload may still be coming, however long ago its start reached Redis. For all else, it's
+    // this Daemon's clock that counts, unless it's behind Redis's.
+    const heardAt = msg.type === "http.req.start" ? reachedRedisAt : Math.max(reachedRedisAt, Date.now());
     if (!("sentAt" in msg) || heardAt - msg.sentAt < STILL_AWAITED_MS) return onMessage(msg, streamId);
     if (msg.type === "http.req.end") {
       return onMessage({ type: "http.req.abort", reqId: msg.reqId, gatewayId: msg.gatewayId }, streamId);

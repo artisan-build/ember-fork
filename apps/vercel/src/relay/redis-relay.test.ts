@@ -480,6 +480,8 @@ describe.each([
         void ask(relay, "given up on", type, Date.now() - 30_000);
       }
       void ask(relay, "late", "http.req", Date.now() - 10_000);
+      // The Daemon's own clock may be behind, too.
+      vi.setSystemTime(Date.now() - 15_000);
     };
     expect(await hearUntil(relay, "late", { leaseGen: 7, onReady: askLate })).toEqual([
       "http.req.abort given up on",
