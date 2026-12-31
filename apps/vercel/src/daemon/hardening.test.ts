@@ -953,7 +953,7 @@ describe("EmberVercelDaemon behind its gateways", () => {
   async function startDaemon(
     relay: InMemoryRelay,
     fetch: WorkerModule["default"]["fetch"],
-    leaseUrl = "file::memory:",
+    { leaseUrl = "file::memory:", drainTimeoutMs = 200 } = {},
   ): Promise<EmberVercelDaemon> {
     const client = createClient({ url: leaseUrl });
     const leaseManager = new LeaseManager({ client, holder: `daemon-${cleanups.length}` });
@@ -972,7 +972,7 @@ describe("EmberVercelDaemon behind its gateways", () => {
         OutsideAi: other,
       },
     });
-    const daemon = new EmberVercelDaemon({ host, relay, leaseManager, drainTimeoutMs: 200 });
+    const daemon = new EmberVercelDaemon({ host, relay, leaseManager, drainTimeoutMs });
     cleanups.push(async () => {
       await daemon.shutdown();
       client.close();
@@ -1021,6 +1021,10 @@ describe("EmberVercelDaemon behind its gateways", () => {
     await new Promise<void>((resolve) => ws.once("open", resolve));
     return { ws, closed };
   }
+
+  /** An answer whose end never comes. */
+  const endlessDownload = () =>
+    new Response(new ReadableStream({ start: (body) => body.enqueue(new Uint8Array(RELAY_CHUNK_BYTES * 2)) }));
 
   const asksToOpen = (relay: InMemoryRelay) => relay.publishedIn.filter((msg) => msg.type === "ws.open").length;
 
@@ -1081,7 +1085,7 @@ describe("EmberVercelDaemon behind its gateways", () => {
   it("has tabs reconnect when its gateway heard neither the last Daemon go nor this one start", async () => {
     const relay = new InMemoryRelay();
     const leaseUrl = sharedLease();
-    const last = await startDaemon(relay, intoTheRoom, leaseUrl);
+    const last = await startDaemon(relay, intoTheRoom, { leaseUrl });
     const address = await startGateways(relay);
     const before = await openSocket(address);
 
@@ -1090,7 +1094,7 @@ describe("EmberVercelDaemon behind its gateways", () => {
       msg.type === "ws.close" ? "unheard" : await publishOut(gatewayId, msg);
     relay.publishControl = async () => {};
     await last.shutdown();
-    await startDaemon(relay, intoTheRoom, leaseUrl);
+    await startDaemon(relay, intoTheRoom, { leaseUrl });
     const after = await openSocket(address);
 
     before.ws.send(LOCAL_PING_PAYLOAD);
@@ -1142,13 +1146,13 @@ describe("EmberVercelDaemon behind its gateways", () => {
         await vi.waitFor(() => expect(last.isHealthy).toBe(false));
         return await intoTheRoom(request, env);
       },
-      leaseUrl,
+      { leaseUrl },
     );
     const socket = openSocket(await startGateways(relay));
     await vi.waitFor(() => expect(asked).toBe(1));
     await last.shutdown();
 
-    await startDaemon(relay, intoTheRoom, leaseUrl);
+    await startDaemon(relay, intoTheRoom, { leaseUrl });
     const { ws } = await socket;
     await new Promise((resolve) => setTimeout(resolve, 100));
     expect(ws.readyState).toBe(WebSocket.OPEN);
@@ -1157,7 +1161,7 @@ describe("EmberVercelDaemon behind its gateways", () => {
   it("makes a change asked for after the last Daemon stopped and before this one began, and no other", async () => {
     const relay = new InMemoryRelay();
     const leaseUrl = sharedLease();
-    const last = await startDaemon(relay, () => new Response("by the last"), leaseUrl);
+    const last = await startDaemon(relay, () => new Response("by the last"), { leaseUrl });
     const address = await startGateways(relay);
     expect(await save(address)).toBe("200 by the last");
     await last.shutdown();
@@ -1165,7 +1169,7 @@ describe("EmberVercelDaemon behind its gateways", () => {
     await vi.waitFor(() => expect(relay.publishedIn).toHaveLength(2));
 
     let changes = 0;
-    await startDaemon(relay, () => new Response(`by the next, ${++changes}`), leaseUrl);
+    await startDaemon(relay, () => new Response(`by the next, ${++changes}`), { leaseUrl });
     expect(await saving).toBe("200 by the next, 1");
     expect(await save(address)).toBe("200 by the next, 2");
   });
@@ -1184,17 +1188,43 @@ describe("EmberVercelDaemon behind its gateways", () => {
     expect(await saving).toBe("200 made");
   });
 
-  it("ends an upload it won't hear the rest of, rather than leave it waiting", async () => {
+  it("breaks off uploads and downloads under way as it stops, rather than wait for them", async () => {
     const relay = new InMemoryRelay();
-    const daemon = await startDaemon(relay, async (request) => new Response(await request.text()));
+    const daemon = await startDaemon(
+      relay,
+      async (request) => (request.body ? new Response(await request.text()) : endlessDownload()),
+      { drainTimeoutMs: 60_000 },
+    );
     const address = await startGateways(relay);
 
     const upload = http.request(`http://${address}/file`, { method: "PUT" });
     const answered = new Promise<number>((resolve) => upload.once("response", (res) => resolve(res.statusCode!)));
     upload.write(Buffer.alloc(RELAY_CHUNK_BYTES * 2));
     await vi.waitFor(() => expect(relay.publishedIn.some((msg) => msg.type === "http.req.chunk")).toBe(true));
+    const download = await fetch(`http://${address}/file`);
     await daemon.shutdown();
+
     expect(await answered).toBe(502);
+    await expect(download.arrayBuffer()).rejects.toThrow();
     upload.destroy();
+  });
+
+  it("breaks off what it still hasn't answered when it runs out of time to stop", async () => {
+    const relay = new InMemoryRelay();
+    let begun = 0;
+    const daemon = await startDaemon(relay, async (request) => {
+      begun++;
+      if (request.method === "PUT") return await new Promise<never>(() => {});
+      await vi.waitFor(() => expect(daemon.isHealthy).toBe(false));
+      return endlessDownload();
+    });
+    const address = await startGateways(relay);
+    const saving = save(address);
+    const download = fetch(`http://${address}/file`);
+    await vi.waitFor(() => expect(begun).toBe(2));
+    await daemon.shutdown();
+
+    expect(await saving).toMatch(/^502 /);
+    await expect((await download).arrayBuffer()).rejects.toThrow();
   });
 });

@@ -16,8 +16,10 @@ import {
 const STREAM_MAXLEN = 20_000;
 const GATEWAY_OUT_TTL_SEC = 86_400;
 const PUBLISH_DEDUP_TTL_SEC = 300;
+/** Outlasts the slowest stop of one Daemon and the slowest start of the next. */
+const LEFT_OFF_TTL_SEC = 600;
 /** A gateway gives up on a request after 25 seconds, so there's no use in answering one much older. */
-const LEFT_OFF_TTL_SEC = 20;
+const STILL_AWAITED_MS = 20_000;
 const CLOSE_QUIT_TIMEOUT_MS = 2_000;
 const LISTEN_RETRY_MIN_MS = 250;
 const LISTEN_RETRY_MAX_MS = 10_000;
@@ -51,6 +53,9 @@ export function compareStreamId(a: string, b: string): number {
   return aSeq < bSeq ? -1 : 1;
 }
 
+/** The stream ID after which come the requests that a gateway still waits for at `now`. */
+const stillAwaitedSince = (now: number): string => `${now - STILL_AWAITED_MS}-0`;
+
 /**
  * Atomically appends to the durable Redis Stream with a monotonic sequence number AND
  * publishes the payload on Pub/Sub in one RTT, guarded by an idempotent per-publish
@@ -82,7 +87,7 @@ export interface ConsumeOptions {
 }
 
 export interface ConsumeInOptions extends ConsumeOptions {
-  /** The Daemon's lease generation. It reads on from where the one before it left off, if that was a moment ago. */
+  /** The Daemon's lease generation. It reads on from where the one before it left off, but for what's too old. */
   readonly leaseGen?: number;
 }
 
@@ -258,14 +263,22 @@ export class RedisRelay implements EmberRelay {
     const { leaseGen } = options;
     const leftOffAt = await this.#consumeStream<RelayInEnvelope>(
       STREAM_IN,
-      async () =>
-        (leaseGen === undefined ? null : await this.#pub.get(leftOffKeyOf(STREAM_IN, leaseGen - 1))) ?? "$",
+      () => this.#findInStart(leaseGen),
       signal,
       onMessage,
       options,
     );
     if (leaseGen === undefined || leftOffAt === null) return;
     await this.#pub.set(leftOffKeyOf(STREAM_IN, leaseGen), leftOffAt, "EX", LEFT_OFF_TTL_SEC);
+  }
+
+  async #findInStart(leaseGen: number | undefined): Promise<string> {
+    const leftOffAt = leaseGen === undefined ? null : await this.#pub.get(leftOffKeyOf(STREAM_IN, leaseGen - 1));
+    if (leftOffAt === null) return "$";
+    // Redis's own clock, as it's the one that dates the stream.
+    const [seconds] = await this.#pub.time();
+    const awaitedSince = stillAwaitedSince(Number(seconds) * 1_000);
+    return compareStreamId(leftOffAt, awaitedSince) > 0 ? leftOffAt : awaitedSince;
   }
 
   async consumeOut(
@@ -673,10 +686,12 @@ export class InMemoryRelay implements EmberRelay {
       onReady?.();
       return;
     }
-    const leftOffAt = leaseGen === undefined ? undefined : this.#inLeftOffAt.get(leaseGen - 1);
+    const leftOffAt = this.#inLeftOffAt.get((leaseGen ?? 0) - 1) ?? this.#inSeq;
+    const awaitedSince = stillAwaitedSince(Date.now());
+    const unheard = this.#inStream.find(({ seq, id }) => seq > leftOffAt && compareStreamId(id, awaitedSince) > 0);
     const consumer: StreamConsumer<RelayInEnvelope> = {
       // Tail semantics ("$") unless the last Daemon left off: only receive entries published from now on.
-      expectedSeq: (leftOffAt ?? this.#inSeq) + 1,
+      expectedSeq: unheard?.seq ?? this.#inSeq + 1,
       chain: Promise.resolve(),
       signal,
       onMessage,

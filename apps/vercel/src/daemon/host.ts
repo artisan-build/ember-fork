@@ -202,39 +202,11 @@ export class EmberVercelDaemon {
     this.#shutdownPromise = (async () => {
       const leaseGen = this.#leaseManager.currentLease?.generation ?? 0;
 
-      // Abort active HTTP request/SSE streams and close active incoming body streams, each with a
-      // terminal `http.res.abort` so gateways immediately end the request instead of hanging.
-      // One that's all here but not yet answered still gets its answer, within the drain budget.
-      const streamAbortPromises: Promise<void>[] = [];
-      for (const req of this.#activeRequests.values()) {
-        if (req.bodyClosed && !req.headersSent) continue;
-        req.abort.abort();
-        if (req.bodyController && !req.bodyClosed) {
-          req.bodyClosed = true;
-          try {
-            req.bodyController.error(new Error("Daemon shutting down"));
-          } catch {
-            // Stream already closed.
-          }
-        }
-        if (!req.streamEnded && !req.abortSent) {
-          const gen = req.leaseGen > 0 ? req.leaseGen : leaseGen;
-          if (gen > 0) {
-            req.abortSent = true;
-            streamAbortPromises.push(
-              this.#relay
-                .publishOut(req.gatewayId, {
-                  type: "http.res.abort",
-                  reqId: req.reqId,
-                  leaseGen: gen,
-                  reason: "daemon_shutdown",
-                })
-                .then(() => {})
-                .catch(() => {}),
-            );
-          }
-        }
-      }
+      // Break off HTTP requests still arriving and answers (SSE too) still being sent. A request that's
+      // all here but not yet answered still gets its answer, within the drain budget.
+      const brokenOff = [...this.#activeRequests.values()]
+        .filter((req) => !req.bodyClosed || req.headersSent)
+        .map((req) => this.#breakOff(req, leaseGen));
 
       // Close active WebSockets cleanly: send 1012 to browsers and 1001 to DOs. Those not open yet
       // are left for their gateways to ask the next Daemon for.
@@ -274,7 +246,7 @@ export class EmberVercelDaemon {
       const pendingWork = Promise.allSettled([
         this.#consuming,
         ...this.#inFlight,
-        ...streamAbortPromises,
+        ...brokenOff,
         ...socketDrainPromises,
       ]);
       await Promise.race([
@@ -284,6 +256,7 @@ export class EmberVercelDaemon {
           timer.unref?.();
         }),
       ]);
+      for (const req of this.#activeRequests.values()) void this.#breakOff(req, leaseGen);
 
       // Drain this NodeHost's actual Worker + Durable Object waitUntil tasks BEFORE disposing
       // NodeHost and releasing the Turso lease so final emails/webhooks/DO KV writes commit.
@@ -295,6 +268,20 @@ export class EmberVercelDaemon {
     })();
 
     return this.#shutdownPromise;
+  }
+
+  /** Stops a request as this Daemon goes, with a last `http.res.abort` so that its gateway ends it rather than hang. */
+  async #breakOff(req: ActiveHttpRequest, leaseGen: number): Promise<void> {
+    req.abort.abort();
+    if (req.bodyController && !req.bodyClosed) {
+      req.bodyClosed = true;
+      try {
+        req.bodyController.error(new Error("Daemon shutting down"));
+      } catch {
+        // Stream already closed.
+      }
+    }
+    await this.#publishStreamAbort(req, req.leaseGen > 0 ? req.leaseGen : leaseGen, "daemon_shutdown");
   }
 
   #trackTask(task: Promise<void>): void {
