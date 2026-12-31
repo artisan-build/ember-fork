@@ -387,7 +387,10 @@ describe("handleFetchRequest", () => {
     expect(res.status).toBe(502);
   });
 
-  it("has the Daemon drop an upload that breaks off partway", async () => {
+  it.each<[how: string, stop: (body: ReadableStreamDefaultController, gateway: EmberHttpGateway) => void]>([
+    ["that breaks off partway", (body) => body.error(new Error("client stream reset"))],
+    ["still coming when its gateway closes", (_body, gateway) => void gateway.close()],
+  ])("has the Daemon drop an upload %s", async (_how, stop) => {
     const relay = new InMemoryRelay();
     const gateway = new EmberHttpGateway({ relay });
     cleanups.push(() => gateway.close());
@@ -402,7 +405,7 @@ describe("handleFetchRequest", () => {
             const piece = pieces.pop();
             if (piece) return controller.enqueue(piece);
             await vi.waitUntil(() => relay.publishedIn.some((msg) => msg.type === "http.req.chunk"));
-            controller.error(new Error("client stream reset"));
+            stop(controller, gateway);
           },
         }),
         duplex: "half",

@@ -306,6 +306,7 @@ export class EmberHttpGateway {
       pending.requestAbort.abort();
       pending.blobAbort?.abort();
       this.#finishPending(pending);
+      this.#abortOnDaemon(pending, "gateway_shutdown");
       if (!pending.res.destroyed && !pending.res.writableEnded) {
         if (pending.headersSent || pending.res.headersSent) {
           pending.res.destroy();
