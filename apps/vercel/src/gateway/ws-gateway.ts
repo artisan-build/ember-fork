@@ -499,31 +499,18 @@ export class EmberWsGateway {
     this.#deferredCloses.clear();
 
     for (const entry of [...this.#sockets.values()]) {
-      entry.openAbort.abort();
-      entry.dropQueuedFrames = true;
-      this.#clearTimers(entry);
-      entry.rawSocket.off("close", entry.onRawSocketClosed);
-      if (entry.resolveOpen) {
-        const resolve = entry.resolveOpen;
-        entry.resolveOpen = null;
-        resolve({
-          ok: false,
-          status: 503,
-          headers: [["Retry-After", "2"]],
-          bodyB64: Buffer.from("Service Unavailable").toString("base64"),
-        });
-      }
-      entry.state = "closed";
-      if (entry.ws) {
-        safeCloseWs(entry.ws, 1012, "Service Restart", true);
-        if (!entry.rawSocket.destroyed && !entry.rawSocket.writableEnded) {
-          entry.rawSocket.end();
-        }
-      } else if (!entry.rawSocket.destroyed) {
+      if (entry.ws === null) {
+        this.#abortOpeningSocket(entry, "gateway_shutdown");
         entry.rawSocket.destroy();
+        continue;
+      }
+      entry.dropQueuedFrames = true;
+      this.#cleanupSocket(entry);
+      safeCloseWs(entry.ws, 1012, "Service Restart", true);
+      if (!entry.rawSocket.destroyed && !entry.rawSocket.writableEnded) {
+        entry.rawSocket.end();
       }
     }
-    this.#sockets.clear();
     await new Promise<void>((resolve) => this.#wss.close(() => resolve()));
   }
 
@@ -677,7 +664,8 @@ export class EmberWsGateway {
       }
 
       entry.publishedOpen = true;
-      await raceWsAbort(entry.publishOpen(), openAbort.signal);
+      // The Daemon's answer ends the wait too, since Redis's can be lost with the connection.
+      await raceWsAbort(Promise.race([entry.publishOpen(), openPromise]), openAbort.signal);
     } catch (error) {
       if (error instanceof WsOpenAbortedError) {
         // Deadline timer, socket close/error, or gateway shutdown already settled openPromise.
@@ -1009,24 +997,26 @@ export class EmberWsGateway {
   #scheduleCutoffRotation(entry: ManagedSocket): void {
     const span = this.#cutoffMaxMs - this.#cutoffMinMs;
     const delayMs = this.#cutoffMinMs + Math.floor(this.#random() * (span + 1));
-    entry.cutoffTimer = setTimeout(() => {
-      if (entry.state !== "open" || entry.ws === null) return;
-      const ws = entry.ws;
-      entry.closedByDaemon = true; // We send explicit gateway_cutoff close below.
-      this.#cleanupSocket(entry);
-      this.#closeWs(ws, entry.rawSocket, 1012, "Service Restart", true);
-      this.#enqueuePublish(entry, () =>
-        this.#relay.publishIn({
-          type: "ws.close",
-          socketId: entry.socketId,
-          gatewayId: this.gatewayId,
-          code: 1001,
-          reason: "gateway_cutoff",
-          wasClean: true,
-        }),
-      );
-    }, delayMs);
+    entry.cutoffTimer = setTimeout(() => this.#restartSocket(entry, "gateway_cutoff"), delayMs);
     entry.cutoffTimer.unref?.();
+  }
+
+  /** Closes a socket with `1012`, so that its tab opens another, and tells the Daemon why. */
+  #restartSocket(entry: ManagedSocket, reason: string): void {
+    if (entry.state !== "open" || entry.ws === null) return;
+    entry.closedByDaemon = true; // We send an explicit close below.
+    this.#cleanupSocket(entry);
+    this.#closeWs(entry.ws, entry.rawSocket, 1012, "Service Restart", true);
+    this.#enqueuePublish(entry, () =>
+      this.#relay.publishIn({
+        type: "ws.close",
+        socketId: entry.socketId,
+        gatewayId: this.gatewayId,
+        code: 1001,
+        reason,
+        wasClean: true,
+      }),
+    );
   }
 
   #enqueuePublish(entry: ManagedSocket, fn: () => Promise<unknown>): void {
@@ -1053,7 +1043,11 @@ export class EmberWsGateway {
         if (entry.dropQueuedFrames) return;
         await fn();
       })
-      .catch(() => {})
+      .catch(() => {
+        // Its tab would take the frame for sent. On another socket, it asks after what wasn't answered.
+        entry.dropQueuedFrames = true;
+        this.#restartSocket(entry, "frame_lost");
+      })
       .finally(() => {
         entry.pendingPublishBytes = Math.max(0, entry.pendingPublishBytes - accountedBytes);
       });
