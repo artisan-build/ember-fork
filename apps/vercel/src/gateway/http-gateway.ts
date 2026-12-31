@@ -151,32 +151,18 @@ export function isAllowedBlobUrl(rawUrl: string, allowedOrigins: readonly string
   }
 
   for (const pattern of allowedOrigins) {
-    const trimmed = pattern.trim();
-    if (!trimmed) continue;
-    const wildcardIdx = trimmed.indexOf("://*.");
-    if (wildcardIdx !== -1) {
-      const scheme = `${trimmed.slice(0, wildcardIdx).toLowerCase()}:`;
-      const rest = trimmed.slice(wildcardIdx + 5).toLowerCase();
-      // Split optional :port on wildcard pattern
-      const colonIdx = rest.indexOf(":");
-      const suffix = colonIdx === -1 ? rest : rest.slice(0, colonIdx);
-      const port = colonIdx === -1 ? "" : rest.slice(colonIdx + 1);
-      if (parsed.protocol !== scheme) continue;
-      if (port !== parsed.port) continue;
-      const host = parsed.hostname.toLowerCase();
-      if (host.endsWith(`.${suffix}`) && host.length > suffix.length + 1) {
-        return true;
-      }
-      continue;
-    }
-
+    let allowed: URL;
     try {
-      const exact = new URL(trimmed);
-      if (parsed.origin === exact.origin) {
-        return true;
-      }
+      allowed = new URL(pattern.trim());
     } catch {
       // Ignore malformed pattern entry.
+      continue;
+    }
+    if (parsed.protocol !== allowed.protocol || parsed.port !== allowed.port) continue;
+    if (parsed.hostname === allowed.hostname) return true;
+    const suffix = allowed.hostname.startsWith("*.") ? allowed.hostname.slice(1) : null;
+    if (suffix !== null && parsed.hostname.endsWith(suffix) && parsed.hostname.length > suffix.length) {
+      return true;
     }
   }
   return false;
