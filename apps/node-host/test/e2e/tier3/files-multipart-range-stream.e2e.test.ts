@@ -187,10 +187,13 @@ describe.each(["memory", "disk"] as const)(
       expect(posted.attachment.byteSize).toBe(totalSize);
       expect(posted.attachment.name).toBe("archive.bin");
 
-      const anon = server.createClient();
+      // Signed out, the browser is sent to sign in.
+      const signedOutRes = await server.createClient().get(posted.attachment.url);
+      expect(signedOutRes.status).toBe(302);
+      expect(signedOutRes.headers.get("location")).toBe(`${server.url}/session/new`);
 
       // HEAD: 200, exact Content-Length, Last-Modified present, NO ETag/X-Version/CSP.
-      const headRes = await anon.head(posted.attachment.url);
+      const headRes = await guest.client.head(posted.attachment.url);
       expect(headRes.status).toBe(200);
       expect(headRes.headers.get("content-length")).toBe(String(totalSize));
       const lastModified = headRes.headers.get("last-modified");
@@ -201,7 +204,7 @@ describe.each(["memory", "disk"] as const)(
       expect((await headRes.arrayBuffer()).byteLength).toBe(0);
 
       // Single Range at start of file (Part 1).
-      const startRangeRes = await anon.getRange(posted.attachment.url, "bytes=0-63");
+      const startRangeRes = await guest.client.getRange(posted.attachment.url, "bytes=0-63");
       expect(startRangeRes.status).toBe(206);
       expect(startRangeRes.headers.get("content-range")).toBe(`bytes 0-63/${totalSize}`);
       const startRangeBytes = new Uint8Array(await startRangeRes.arrayBuffer());
@@ -210,7 +213,7 @@ describe.each(["memory", "disk"] as const)(
       // Single Range straddling the 10 MiB boundary between Part 1 and Part 2.
       const straddleStart = E2E_UPLOAD_PART_SIZE - 10;
       const straddleEnd = totalSize - 1;
-      const straddleRes = await anon.getRange(
+      const straddleRes = await guest.client.getRange(
         posted.attachment.url,
         `bytes=${straddleStart}-${straddleEnd}`,
       );
@@ -223,7 +226,7 @@ describe.each(["memory", "disk"] as const)(
       expect(Buffer.compare(straddleBytes, payload.subarray(straddleStart, totalSize))).toBe(0);
 
       // Multi-range 206 -> multipart/byteranges streamed through byteStream(length).
-      const multiRangeRes = await anon.getRange(
+      const multiRangeRes = await guest.client.getRange(
         posted.attachment.url,
         `bytes=0-15, ${E2E_UPLOAD_PART_SIZE}-${E2E_UPLOAD_PART_SIZE + 15}`,
       );
@@ -246,13 +249,13 @@ describe.each(["memory", "disk"] as const)(
       ).toBe(0);
 
       // Unsatisfiable Range -> 416.
-      const unsatRes = await anon.getRange(posted.attachment.url, "bytes=20000000-20000010");
+      const unsatRes = await guest.client.getRange(posted.attachment.url, "bytes=20000000-20000010");
       expect(unsatRes.status).toBe(416);
       expect(unsatRes.headers.get("content-range")).toBe(`bytes */${totalSize}`);
       expect(await unsatRes.text()).toBe("Byte range unsatisfiable\n");
 
       // Conditional Last-Modified / If-Modified-Since -> 304 Not Modified.
-      const notModRes = await anon.get(posted.attachment.url, {
+      const notModRes = await guest.client.get(posted.attachment.url, {
         headers: { "If-Modified-Since": lastModified! },
       });
       expect(notModRes.status).toBe(304);
@@ -299,7 +302,7 @@ describe.each(["memory", "disk"] as const)(
       const msgB = (await resB.json()) as E2eFileMessage;
       expect(msgA.id).toBe(msgB.id);
 
-      const servedRes = await server.createClient().get(msgA.attachment.url);
+      const servedRes = await ada.client.get(msgA.attachment.url);
       expect(servedRes.status).toBe(200);
       const storedBytes = new Uint8Array(await servedRes.arrayBuffer());
       expect(storedBytes.byteLength).toBe(4096);
@@ -322,7 +325,7 @@ describe.each(["memory", "disk"] as const)(
       expect(previewedMsg.attachment.height).toBe(1200);
       expect(previewedMsg.attachment.previewUrl).toBeTruthy();
 
-      const previewRes = await server.createClient().get(previewedMsg.attachment.previewUrl!);
+      const previewRes = await ada.client.get(previewedMsg.attachment.previewUrl!);
       expect(previewRes.status).toBe(200);
       expect(previewRes.headers.get("content-type")).toBe("image/webp");
       const webpBytes = new Uint8Array(await previewRes.arrayBuffer());
