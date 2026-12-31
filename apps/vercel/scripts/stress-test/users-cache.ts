@@ -15,7 +15,17 @@ export interface UsersCacheFile {
   readonly joinCode: string;
   readonly admin: Session;
   readonly users: readonly CachedUserEntry[];
+  /** The highest index given to anyone so far, in files since it was added. */
+  readonly lastUserIndex?: number;
   readonly updatedAt: string;
+}
+
+/**
+ * The highest index `cache` has given anyone, whom it may no longer list: those who failed to join, or
+ * whose session has ended, may still have the email address made from theirs.
+ */
+export function lastIndexIn(cache: UsersCacheFile): number {
+  return Math.max(cache.lastUserIndex ?? 0, ...cache.users.map((entry) => entry.spec.index));
 }
 
 export function hydrateFakeUserSpec(entry: CachedUserEntry["spec"]): FakeUserSpec {
