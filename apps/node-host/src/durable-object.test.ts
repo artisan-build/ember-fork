@@ -1672,8 +1672,9 @@ describe("blockConcurrencyWhile & ctx.waitUntil", () => {
       async bump(): Promise<number> {
         await queryDatabase();
         const count = (await this.ctx.storage.get<number>("count")) ?? 0;
-        await this.ctx.storage.put("count", count + 1);
-        return count + 1;
+        const step = (await this.ctx.storage.get<number>("step")) ?? 1;
+        await this.ctx.storage.put("count", count + step);
+        return count + step;
       }
       async wakeBy(time: number): Promise<void> {
         await queryDatabase();
