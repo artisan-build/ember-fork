@@ -275,11 +275,15 @@ async function generateVapidKeys(): Promise<VapidKeyVars> {
   return { VAPID_PUBLIC_KEY: point.toString("base64url"), VAPID_PRIVATE_KEY: d! };
 }
 
+/** Whether `value` is text that `pattern` matches: `test` alone would take a list holding such text, too. */
+const isKey = (value: unknown, pattern: RegExp): value is string =>
+  typeof value === "string" && pattern.test(value);
+
 function parseVapidKeys(text: string): VapidKeyVars | null {
   try {
-    const { VAPID_PUBLIC_KEY = "", VAPID_PRIVATE_KEY = "" } = JSON.parse(text) as Partial<VapidKeyVars>;
+    const { VAPID_PUBLIC_KEY, VAPID_PRIVATE_KEY } = JSON.parse(text) as Record<string, unknown>;
     const valid =
-      VAPID_PUBLIC_KEY_RE.test(VAPID_PUBLIC_KEY) && VAPID_PRIVATE_KEY_RE.test(VAPID_PRIVATE_KEY);
+      isKey(VAPID_PUBLIC_KEY, VAPID_PUBLIC_KEY_RE) && isKey(VAPID_PRIVATE_KEY, VAPID_PRIVATE_KEY_RE);
     return valid ? { VAPID_PUBLIC_KEY, VAPID_PRIVATE_KEY } : null;
   } catch {
     return null;

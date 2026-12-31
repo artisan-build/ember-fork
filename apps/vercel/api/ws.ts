@@ -1,8 +1,10 @@
 import http from "node:http";
+import { PREVIEW_NOTICE, isPreview } from "../src/gateway/preview.ts";
 import {
   DEFAULT_WS_CUTOFF_MAX_MS,
   DEFAULT_WS_CUTOFF_MIN_MS,
   EmberWsGateway,
+  writeRawHttpResponse,
 } from "../src/gateway/ws-gateway.ts";
 import { RedisRelay, resolveRedisUrl } from "../src/relay/redis-relay.ts";
 
@@ -37,6 +39,11 @@ const server = http.createServer((_req, res) => {
 });
 
 server.on("upgrade", (req, socket, head) => {
+  if (isPreview(process.env)) {
+    socket.on("error", () => {});
+    writeRawHttpResponse(socket, 503, undefined, [], Buffer.from(PREVIEW_NOTICE));
+    return;
+  }
   try {
     void getGateway().handleUpgrade(req, socket, head);
   } catch {

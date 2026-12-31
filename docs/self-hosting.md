@@ -168,12 +168,13 @@ The rest of this guide is written for Cloudflare, and holds on Vercel but for th
   author: from a private repository, Vercel deploys the commits of your team's members. Each deployment
   puts a new Daemon in the last one's place, which cuts everyone off for two to four seconds. Tabs come
   back by themselves, and nothing sent meanwhile is lost. Vercel deploys a pull request's branch too, as a
-  Preview, but starts no Daemon for one, so all a Preview says is whether the update builds.
+  Preview, which shows only whether the update builds: it has no Daemon, and leaves your Ember alone.
 - **Email** goes through Resend, as Ember sends with Cloudflare Email Service only from a Worker.
 - **Ember AI, hangs and Turnstile** run on Cloudflare wherever Ember does, so they take a Cloudflare
   account, whose keys an administrator gives Ember in Admin. Setting Ember up doesn't ask about hangs.
-- **Files** go from the browser straight to the Blob store. There's no Cloudflare Images there, so a
-  picture whose sender's browser made no preview, such as a bot's, shows as a file to download.
+- **Files** go from the browser straight to the Blob store. There's no Cloudflare Images there to make the
+  preview a sender's browser doesn't, so a picture that needs one, such as a HEIC, or a bot's of over
+  5 MiB, shows as a file to download.
 - **Storage** is one database for the whole Ember, as on [`d1`](#storage-durable-object-sqlite-or-d1),
   whatever `STORAGE_BACKEND` says.
 - **A custom domain** is added in the project's **Settings**, under **Domains**, and then under Domain
@@ -299,8 +300,8 @@ release's pull request brings the reverted one's changes again, with its own. To
 the workflow in the Actions tab.
 
 `apps/worker/scripts/update-ember.ts` makes the update, wherever git 2.40 or newer runs. For a copy on
-GitLab, which doesn't run GitHub's workflows, or to update by hand, run it in a clone of your copy, and
-it leaves the update on a branch for you to push and merge:
+GitLab or Bitbucket, which don't run GitHub's workflows, or to update by hand, run it in a clone of your
+copy, and it leaves the update on a branch for you to push and merge:
 
 ```sh
 node apps/worker/scripts/update-ember.ts    # makes update-ember/<the release>

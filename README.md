@@ -334,7 +334,7 @@ least. Vercel suits a team whose projects, sign-ins and bills are already there.
 | **Files** | An R2 bucket | A private [Vercel Blob](https://vercel.com/docs/vercel-blob) store |
 | **Email** | Resend, or Cloudflare Email Service | Resend |
 | **@ember, agents and hangs** | AI Gateway, Workers AI and the Realtime SFU | The same, so they take a Cloudflare account as well |
-| **Previews of pictures** | Made by the sender's browser, or by Cloudflare Images where it can't | Made by the sender's browser. Where it can't, the picture is a file to download |
+| **Previews of pictures** | Made by the sender's browser, or by Cloudflare Images where it can't | Made by the sender's browser. Where it can't, a HEIC, or a picture over 5 MB, is a file to download |
 | **Where it runs** | On Cloudflare's network, each room near whoever opened it first | In one place, Washington, D.C. |
 | **Accounts it takes** | Cloudflare's, on the free plan or a paid one, and GitHub's or GitLab's | Vercel's, on the Pro plan, and GitHub's, GitLab's or Bitbucket's. Turso's and Upstash's come with it |
 | **How proven it is** | What Ember has run on since its first release | New in December 2026, and tested on a real deployment with 20 people talking at once. Vercel's Daemons are in public beta |
@@ -381,7 +381,8 @@ Email, @ember, hangs and a domain cost the same on both, as [What it costs](#wha
    `.github` folder: the build log says how, with a link to GitHub's editor with it filled in for you
    to commit, or create `.github/workflows/update-ember.yml` in your copy with what
    [Ember's](https://github.com/NYLLON-SOFTWARE/ember/blob/main/.github/workflows/update-ember.yml)
-   has.
+   has. GitLab doesn't run it: [Updating](docs/self-hosting.md#updating) has the way to update a copy
+   there.
 5. Trim the API token Cloudflare made for your copy's builds, `<your Worker> build token`, which may edit
    nearly everything in your account, every R2 bucket included, though Ember's builds need little of
    that: in **My Profile**, under **API Tokens**, choose **Edit** on it, not Roll, and remove every
@@ -389,8 +390,8 @@ Email, @ember, hangs and a domain cost the same on both, as [What it costs](#wha
    `d1`. [The build's token](docs/self-hosting.md#the-builds-token) says why.
 6. Invite your team with the join link on general's welcome card, or by email.
 
-From then on, every push to your copy deploys again, and each new release of Ember arrives in your copy
-as a pull request that deploys it once you merge it, while Ember's admin settings say it's out, with a
+From then on, every push to your copy deploys again, and each new release of Ember arrives in a copy on
+GitHub as a pull request that deploys it once you merge it, while Ember's admin settings say it's out, with a
 button that opens the workflow on GitHub to run it sooner. A copy can take the next release's betas
 too, only when it asks for them, as [Betas](docs/self-hosting.md#betas) says. The
 [self-hosting guide](docs/self-hosting.md) covers updating, deploying from your own machine, a custom
@@ -413,12 +414,13 @@ domain, email, push notifications, Memberful, single sign-on, AI, apps, hangs an
    who finds the address first can take it over. Forgot it? Give `EMBER_SETUP_PASSWORD` a new value in
    the project's **Settings**, under **Environment Variables**, and redeploy.
 6. Add the Update Ember workflow to your copy, which the button leaves out: the build log says how, with
-   a link to GitHub's editor with it filled in for you to commit.
+   a link to GitHub's editor with it filled in for you to commit. GitLab and Bitbucket don't run it:
+   [Updating](docs/self-hosting.md#updating) has the way to update a copy there.
 7. Invite your team with the join link on general's welcome card, or by email.
 
 From then on, as on Cloudflare, every push to your copy deploys again, and each new release of Ember
-arrives as a pull request that deploys it once you merge it. A deployment cuts everyone off for two to
-four seconds, and nothing they send meanwhile is lost.
+arrives in a copy on GitHub as a pull request that deploys it once you merge it. A deployment cuts everyone
+off for two to four seconds, and nothing they send meanwhile is lost.
 [Deploying to Vercel](docs/self-hosting.md#deploying-to-vercel) has the rest, such as your own domain,
 and what's different there.
 

@@ -979,7 +979,8 @@ describe("EmberVercelDaemon & runtime hardening", () => {
     expect(await resolve()).toEqual(made);
 
     // A pair that can't be read is never made anew, which would lose every subscription.
-    for (const unreadable of ["", "{}", "null", new TextDecoder().decode(theirs).slice(0, 100)]) {
+    const listed = JSON.stringify({ ...made, VAPID_PUBLIC_KEY: [made!.VAPID_PUBLIC_KEY] });
+    for (const unreadable of ["", "{}", "null", listed, new TextDecoder().decode(theirs).slice(0, 100)]) {
       store.set(VAPID_KEYS_BLOB_KEY, new TextEncoder().encode(unreadable));
       await expect(resolve()).rejects.toThrow(/invalid or truncated; set VAPID_PUBLIC_KEY/);
     }

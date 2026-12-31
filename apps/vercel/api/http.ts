@@ -1,5 +1,6 @@
-import { handleFetchRequest } from "../src/gateway/fetch-bridge.ts";
+import { handleFetchRequest, plainResponse } from "../src/gateway/fetch-bridge.ts";
 import { EmberHttpGateway } from "../src/gateway/http-gateway.ts";
+import { PREVIEW_NOTICE, isPreview } from "../src/gateway/preview.ts";
 import { RedisRelay, resolveRedisUrl } from "../src/relay/redis-relay.ts";
 
 let gateway: EmberHttpGateway | null = null;
@@ -24,6 +25,7 @@ function getGateway(): EmberHttpGateway {
 
 export default {
   async fetch(request: Request): Promise<Response> {
+    if (isPreview(process.env)) return plainResponse(PREVIEW_NOTICE, 503);
     try {
       return await handleFetchRequest(getGateway(), request);
     } catch (error) {
@@ -31,13 +33,7 @@ export default {
         "[ember:http-gateway] unhandled error:",
         error instanceof Error ? error.message : String(error),
       );
-      return new Response("Internal Server Error", {
-        status: 500,
-        headers: {
-          "Content-Type": "text/plain; charset=utf-8",
-          "Cache-Control": "no-store",
-        },
-      });
+      return plainResponse("Internal Server Error", 500);
     }
   },
 };

@@ -250,7 +250,7 @@ function safeCloseWs(ws: WsWebSocket, code: number, reason: string, wasClean: bo
   }
 }
 
-function writeRawHttpResponse(
+export function writeRawHttpResponse(
   socket: Duplex,
   status: number,
   statusText: string | undefined,
