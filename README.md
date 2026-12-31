@@ -1,14 +1,20 @@
 <p align="center">
-  <img src="docs/screenshots/banner.png" alt="Ember: team chat that's yours, on your own Cloudflare account. Open source, deployed in one click, with no per-seat fees, and every message kept. Beside it, Ember's window in four of its themes.">
+  <img src="docs/screenshots/banner.png" alt="Ember: team chat that's yours, on your own Cloudflare or Vercel account. Open source, deployed in one click, with no per-seat fees, and every message kept. Beside it, Ember's window in four of its themes.">
 </p>
 
 <p align="center">
-  A real-time chat app that runs entirely on Cloudflare.<br>
+  A real-time chat app you host yourself, on Cloudflare or Vercel.<br>
   Rooms, threads, DMs, hangs, files, search, AI agents, bots and push notifications, deployed in one click.
 </p>
 
 <p align="center">
-  <a href="https://deploy.workers.cloudflare.com/?url=https://github.com/NYLLON-SOFTWARE/ember"><img src="https://deploy.workers.cloudflare.com/button" alt="Deploy to Cloudflare"></a>
+  <a href="https://deploy.workers.cloudflare.com/?url=https://github.com/NYLLON-SOFTWARE/ember"><img src="https://deploy.workers.cloudflare.com/button" alt="Deploy to Cloudflare" height="39"></a>
+  &nbsp;
+  <a href="https://vercel.com/new/clone?repository-url=https%3A%2F%2Fgithub.com%2FNYLLON-SOFTWARE%2Fember&amp;project-name=ember&amp;repository-name=ember&amp;env=EMBER_SETUP_PASSWORD&amp;envDescription=Make%20up%20a%20setup%20password%20nobody%20would%20guess.%20Ember%20asks%20for%20it%20once%20on%20the%20setup%20page%20so%20only%20you%20can%20claim%20the%20workspace.&amp;stores=%5B%7B%22type%22%3A%22blob%22%2C%22access%22%3A%22private%22%7D%2C%7B%22type%22%3A%22integration%22%2C%22integrationSlug%22%3A%22tursocloud%22%2C%22productSlug%22%3A%22database%22%2C%22protocol%22%3A%22storage%22%2C%22allowConnectExistingProduct%22%3Atrue%7D%2C%7B%22type%22%3A%22integration%22%2C%22integrationSlug%22%3A%22upstash%22%2C%22productSlug%22%3A%22upstash-kv%22%2C%22protocol%22%3A%22storage%22%2C%22allowConnectExistingProduct%22%3Atrue%7D%5D"><img src="https://vercel.com/button" alt="Deploy with Vercel" height="39"></a>
+</p>
+
+<p align="center">
+  <sub>Which one? <a href="#cloudflare-and-vercel-side-by-side">Cloudflare and Vercel, side by side</a>.</sub>
 </p>
 
 <p align="center">
@@ -16,6 +22,7 @@
   <a href="#eleven-themes-light-and-dark">Themes</a> ·
   <a href="#ember-and-slack-side-by-side">Ember vs Slack</a> ·
   <a href="#what-it-costs">What it costs</a> ·
+  <a href="#cloudflare-and-vercel-side-by-side">Cloudflare vs Vercel</a> ·
   <a href="#get-started">Get started</a> ·
   <a href="docs/self-hosting.md">Self-hosting guide</a>
 </p>
@@ -30,10 +37,12 @@ charges $7.25 for every person, every month, billed annually.
 messages once they're a year old; Ember keeps every message and file for as long as you do.
 
 **Own your conversations.** Messages live in Durable Objects, and files in an R2 bucket, in your
-Cloudflare account. Nobody else hosts your team's chat, and the code is yours to read, change and run.
+Cloudflare account, or in a database and a file store of your own on Vercel. Nobody else hosts your
+team's chat, and the code is yours to read, change and run.
 
 **Nothing to look after.** No servers, containers or databases to patch. One click puts Ember on
-Cloudflare's network, quiet rooms hibernate, and every push to your copy deploys again.
+Cloudflare's network, where quiet rooms hibernate, or on Vercel's, and every push to your copy deploys
+again.
 
 **New in 0.8.** [Eleven themes](#eleven-themes-light-and-dark), a page for
 [the threads you follow](#keep-up-with-your-threads), cards that say [who's who](#know-whos-who),
@@ -117,8 +126,8 @@ can run to 40,000 characters.
 
 Share files of up to 250 MB. Pictures show in the conversation, GIFs play, videos play in a card
 player of Ember's own, and sounds in one that draws their waveform, while everything else is a click
-away. Files go to an R2 bucket in your Cloudflare account, which charges nothing for downloads, and
-open only for someone signed in who's in the file's room.
+away. Files go to an R2 bucket in your Cloudflare account, which charges nothing for downloads, or to a
+private Blob store in your Vercel one, and open only for someone signed in who's in the file's room.
 
 ![A quote, a PDF, and a video in Ember's card player, in the Design room](docs/screenshots/files.png)
 
@@ -238,9 +247,9 @@ it's yours. Slack's plans are as [slack.com/pricing](https://slack.com/pricing) 
 
 | | Ember | Slack |
 |---|---|---|
-| **Price** | Free and open source. You pay Cloudflare $0, or $5 a month for the whole account | Free plan, or $7.25 (Pro) or $15 (Business+) per person a month, billed annually |
+| **Price** | Free and open source. You pay Cloudflare $0, or $5 a month for the whole account, or about $45 a month on Vercel | Free plan, or $7.25 (Pro) or $15 (Business+) per person a month, billed annually |
 | **Message history** | Everything, for as long as you keep it | Free: the last 90 days, and messages are deleted after a year. Paid plans: everything |
-| **Where it runs** | Your Cloudflare account, or a machine of your own, on Node | Slack's cloud |
+| **Where it runs** | Your Cloudflare or Vercel account, or a machine of your own, on Node | Slack's cloud |
 | **Source code** | MIT license, on GitHub | Closed |
 | **Your own domain** | ✅ such as chat.example.com | — only yourteam.slack.com |
 | **Branding** | Name, logo, tagline, theme, room and navigation icons, and custom CSS | Workspace name and icon |
@@ -285,7 +294,8 @@ want fast, calm, searchable chat that you own outright, Ember is built for you.
 
 ## What it costs
 
-Ember is free. Cloudflare runs it, at its own prices:
+Ember is free. Cloudflare runs it, at its own prices, and Vercel can instead, for more, as
+[the two side by side](#cloudflare-and-vercel-side-by-side) shows:
 
 | | What you pay Cloudflare |
 |---|---|
@@ -301,13 +311,50 @@ The free plan's allowances are daily: once a day's are used up, Ember can't save
 they reset at midnight UTC, so move to Workers Paid before your team outgrows them. Against Slack,
 billed annually:
 
-| | Slack Pro | Slack Business+ | Ember |
-|---|---|---|---|
-| **25 people, for a year** | $2,175 | $4,500 | $0 on Workers Free, or $60 on Workers Paid |
-| **100 people, for a year** | $8,700 | $18,000 | $60 on Workers Paid, plus any use past its allowances |
+| | Slack Pro | Slack Business+ | Ember on Cloudflare | Ember on Vercel |
+|---|---|---|---|---|
+| **25 people, for a year** | $2,175 | $4,500 | $0 on Workers Free, or $60 on Workers Paid | About $540 |
+| **100 people, for a year** | $8,700 | $18,000 | $60 on Workers Paid, plus any use past its allowances | About $840 |
 
-[What it costs](docs/self-hosting.md#what-it-costs), in the self-hosting guide, shows how the estimate
-was made.
+[What it costs](docs/self-hosting.md#what-it-costs), in the self-hosting guide, shows how the estimates
+were made.
+
+## Cloudflare and Vercel, side by side
+
+Ember is the same app on either, from the same code. Cloudflare is what it was built for, and costs
+least. Vercel suits a team whose projects, sign-ins and bills are already there.
+
+### The tech
+
+| | On Cloudflare | On Vercel |
+|---|---|---|
+| **What runs Ember** | [Workers](https://developers.cloudflare.com/workers/) and [Durable Objects](https://developers.cloudflare.com/durable-objects/): each room is an object of its own, which sleeps while the room is quiet | [Functions](https://vercel.com/docs/functions), which hold everyone's connections, and one [Daemon](https://vercel.com/docs/daemons), a container that's always on and runs the same objects on Node |
+| **Messages and search** | Each object's own SQLite database, or one D1 database for everything | One [Turso](https://turso.tech) database, built on SQLite too |
+| **Live updates** | Straight from the room's object to everyone in it | From the Daemon to the Functions, through an [Upstash](https://upstash.com) Redis |
+| **Files** | An R2 bucket | A private [Vercel Blob](https://vercel.com/docs/vercel-blob) store |
+| **Email** | Resend, or Cloudflare Email Service | Resend |
+| **@ember, agents and hangs** | AI Gateway, Workers AI and the Realtime SFU | The same, so they take a Cloudflare account as well |
+| **Previews of pictures** | Made by the sender's browser, or by Cloudflare Images where it can't | Made by the sender's browser. Where it can't, the picture is a file to download |
+| **Where it runs** | On Cloudflare's network, each room near whoever opened it first | In one place, Washington, D.C. |
+| **Accounts it takes** | Cloudflare's, on the free plan or a paid one, and GitHub's or GitLab's | Vercel's, on the Pro plan, and GitHub's, GitLab's or Bitbucket's. Turso's and Upstash's come with it |
+| **How proven it is** | What Ember has run on since its first release | New in December 2026, and tested on a real deployment with 20 people talking at once. Vercel's Daemons are in public beta |
+
+### What each costs a month
+
+Estimates, for people who each send 30 messages a working day, at the prices each company listed on
+December 31, 2026:
+
+| | On Cloudflare | On Vercel |
+|---|---|---|
+| **The plan** | $0 on Workers Free, or $5 on Workers Paid | $20 for Pro, with $20 of usage included |
+| **Running Ember** | Included | About $17 for the Daemon, and $18 to $42 for the Functions and their traffic, less the $20 included with Pro |
+| **Messages and search** | Included | $0 on Turso's free plan |
+| **Live updates** | Included | $10 for Upstash's Fixed 250MB plan |
+| **Files** | 10 GB free, then $0.0185 per GB kept, and nothing for downloads | $0.023 per GB kept, and from $0.12 per GB downloaded |
+| **25 people, in all** | **$0**, or $5 on Workers Paid | **About $45** |
+| **100 people, in all** | **$5** | **About $70** |
+
+Email, @ember, hangs and a domain cost the same on both, as [What it costs](#what-it-costs) says.
 
 ## Get started
 
@@ -349,6 +396,32 @@ too, only when it asks for them, as [Betas](docs/self-hosting.md#betas) says. Th
 [self-hosting guide](docs/self-hosting.md) covers updating, deploying from your own machine, a custom
 domain, email, push notifications, Memberful, single sign-on, AI, apps, hangs and more.
 
+### Deploy to Vercel
+
+1. Have a Vercel team on the [Pro plan](https://vercel.com/pricing). Hobby won't do: Ember's Daemon is
+   always on, which would use up Hobby's allowance in about 17 days of each month, and its connections
+   stay open for longer than Hobby lets a Function run.
+2. Click Vercel's **Deploy** button above, connect your GitHub, GitLab or Bitbucket account, name your
+   copy of Ember, pick the team, and press **Create**.
+3. Add the three stores the form asks for, each a new one, as two Embers can't share: **Blob**, for
+   files; **Turso**, for messages, in US East (Virginia) on its free Starter plan; and **Upstash for
+   Redis**, for live updates, in Washington, D.C. on **Fixed 250MB**, for $10 a month. A chat asks a lot
+   of small things of Redis, and Upstash's Pay As You Go plan charges for every one.
+4. Make up a setup password, type it in, and press **Deploy**. Nothing is deployed until you do.
+5. Open the address Vercel gives your project, `https://<your project>.vercel.app`, type the setup
+   password, and create your community and its administrator. Only that password opens setup, so nobody
+   who finds the address first can take it over. Forgot it? Give `EMBER_SETUP_PASSWORD` a new value in
+   the project's **Settings**, under **Environment Variables**, and redeploy.
+6. Add the Update Ember workflow to your copy, which the button leaves out: the build log says how, with
+   a link to GitHub's editor with it filled in for you to commit.
+7. Invite your team with the join link on general's welcome card, or by email.
+
+From then on, as on Cloudflare, every push to your copy deploys again, and each new release of Ember
+arrives as a pull request that deploys it once you merge it. A deployment cuts everyone off for two to
+four seconds, and nothing they send meanwhile is lost.
+[Deploying to Vercel](docs/self-hosting.md#deploying-to-vercel) has the rest, such as your own domain,
+and what's different there.
+
 ### Try it on your computer
 
 With Node 22.22.2+, 24.15+ or 26+, and pnpm 10:
@@ -379,12 +452,15 @@ to set before anyone else can reach it.
   sessions within a minute. The [security notes](docs/self-hosting.md#security-notes) have the rest.
 - **Tested hard.** The Worker's tests run on both storage backends, and browser tests drive the app on
   a desktop and on seven emulated phones, from a 320px iPhone SE up, and again in Safari's engine.
+- **At home elsewhere.** The same Worker and Durable Objects run on Node, as they are, which is how Ember
+  runs on your own machine, and [on Vercel](apps/vercel/README.md).
 
 ## Learn more
 
-- [Self-hosting guide](docs/self-hosting.md): deploying, running it on Node, updates and betas, what it
-  costs, custom domains, who can join, single sign-on, email, push notifications, files, Ember AI,
-  agents, apps, outside AI, hangs and security.
+- [Self-hosting guide](docs/self-hosting.md): deploying to Cloudflare or Vercel, running it on Node,
+  updates and betas, what it costs, custom domains, who can join, single sign-on, email, push
+  notifications, files, Ember AI, agents, apps, outside AI, hangs and security.
+- [Ember on Vercel](apps/vercel/README.md): what runs it there, and its settings.
 - [Slack-compatible webhooks](docs/slack-webhooks.md): what bots can post, and how it looks.
 - [The models file](docs/models.md): the models every copy of Ember offers, and how to change them.
 - [Releases](https://github.com/NYLLON-SOFTWARE/ember/releases): what each version of Ember
