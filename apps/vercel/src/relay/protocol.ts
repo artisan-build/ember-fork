@@ -67,6 +67,7 @@ export type RelayInEnvelope =
       readonly reqId: string;
       readonly gatewayId: string;
       readonly seq: number;
+      readonly sentAt: number;
     }
   | {
       readonly type: "http.req.abort";

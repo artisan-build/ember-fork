@@ -18,7 +18,7 @@ const GATEWAY_OUT_TTL_SEC = 86_400;
 const PUBLISH_DEDUP_TTL_SEC = 300;
 /** Longer than a site should go without a Daemon. The next one skips what's too old by then anyway. */
 const LEFT_OFF_TTL_SEC = 86_400;
-/** A gateway gives up on a request 25 seconds after sending the last of it, and a Daemon needs time to answer. */
+/** A gateway gives up on a request 25 seconds after the last of it came, and a Daemon needs time to answer. */
 const STILL_AWAITED_MS = 20_000;
 /** A gateway's Function may run this long, so no upload takes longer to arrive. */
 const LONGEST_UPLOAD_MS = 300_000;
@@ -61,27 +61,19 @@ const idBefore = (now: number, ms: number): string => `${now - ms}-0`;
 type InListener = (msg: RelayInEnvelope, streamId: string) => Promise<void> | void;
 
 /**
- * Whether what `msg` asks for came so late that its gateway has given up on it. One that loses Redis sends
- * its last messages again once it's back, however long that takes. By then Redis may have forgotten that it
- * had them the first time, so a change could be made twice.
+ * Has `onMessage` hear what's asked only while its gateway still waits for an answer. That can be long over:
+ * a gateway that loses Redis sends its last messages again once it's back, and a Daemon that does, or that
+ * has only just started, reads all that it missed. Answered then, a request would change something after its
+ * client was told that it failed, or for a second time, as Redis may have forgotten that it had it before.
  */
-function cameTooLate(msg: RelayInEnvelope, streamId: string): boolean {
-  return "sentAt" in msg && compareStreamId(streamId, `${msg.sentAt + STILL_AWAITED_MS}-0`) > 0;
-}
-
-/**
- * Has `onMessage` hear only what a Daemon that starts at `now` can still answer. Of what was sent too long
- * ago, that's uploads, as the rest of one may still be coming, but none whose end is as old.
- */
-function hearAwaited(now: number, onMessage: InListener): InListener {
-  const awaitedSince = idBefore(now, STILL_AWAITED_MS);
+function hearAwaited(onMessage: InListener): InListener {
   return (msg, streamId) => {
-    if (cameTooLate(msg, streamId)) return;
-    if (compareStreamId(streamId, awaitedSince) > 0) return onMessage(msg, streamId);
+    // The rest of an upload may still be coming, however long ago its start reached Redis.
+    const heardAt = msg.type === "http.req.start" ? Number.parseInt(streamId, 10) : Date.now();
+    if (!("sentAt" in msg) || heardAt - msg.sentAt < STILL_AWAITED_MS) return onMessage(msg, streamId);
     if (msg.type === "http.req.end") {
       return onMessage({ type: "http.req.abort", reqId: msg.reqId, gatewayId: msg.gatewayId }, streamId);
     }
-    if (msg.type.startsWith("http.req.")) return onMessage(msg, streamId);
   };
 }
 
@@ -304,20 +296,16 @@ export class RedisRelay implements EmberRelay {
   ): Promise<void> {
     const { leaseGen } = options;
     let start: string | null = null;
-    let hear = onMessage;
     const leftOffAt = await this.#consumeStream<RelayInEnvelope>(
       STREAM_IN,
       async () => {
         // Found once, or what's asked between one try at listening and the next would go unheard.
         start ??= await this.#findInStart(leaseGen);
-        // By Redis's clock, as that's what dates the stream.
-        const now = Number((await this.#pub.time())[0]) * 1_000;
-        hear = hearAwaited(now, onMessage);
-        const oldest = idBefore(now, LONGEST_UPLOAD_MS);
+        const oldest = idBefore(Date.now(), LONGEST_UPLOAD_MS);
         return compareStreamId(start, oldest) > 0 ? start : oldest;
       },
       signal,
-      (msg, streamId) => hear(msg, streamId),
+      hearAwaited(onMessage),
       options,
     );
     if (leaseGen === undefined || leftOffAt === null) return;
@@ -709,7 +697,7 @@ export class InMemoryRelay implements EmberRelay {
       expectedSeq: unheard?.seq ?? this.#inSeq + 1,
       chain: Promise.resolve(),
       signal,
-      onMessage: hearAwaited(Date.now(), onMessage),
+      onMessage: hearAwaited(onMessage),
     };
     this.#inConsumers.add(consumer);
     onReady?.();

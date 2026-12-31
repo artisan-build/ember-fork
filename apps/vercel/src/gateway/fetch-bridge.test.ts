@@ -414,6 +414,60 @@ describe("handleFetchRequest", () => {
     expect(relay.publishedIn.at(-1)).toMatchObject({ type: "http.req.abort" });
   });
 
+  it("dates a request by when the last of it came, however long Redis then takes", async () => {
+    vi.useFakeTimers({ toFake: ["Date"], now: 0 });
+    cleanups.push(() => void vi.useRealTimers());
+    const passASecond = () => vi.setSystemTime(Date.now() + 1_000);
+
+    class SlowRelay extends InMemoryRelay {
+      override consumeOut(...args: Parameters<InMemoryRelay["consumeOut"]>): Promise<void> {
+        passASecond();
+        return super.consumeOut(...args);
+      }
+      override publishIn(msg: RelayInEnvelope): Promise<string> {
+        passASecond();
+        return super.publishIn(msg);
+      }
+    }
+    const relay = new SlowRelay();
+    const gateway = new EmberHttpGateway({ relay });
+    cleanups.push(() => gateway.close());
+    const stopDaemon = new AbortController();
+    cleanups.push(() => stopDaemon.abort());
+    void relay.consumeIn(stopDaemon.signal, async (msg) => {
+      if (msg.type !== "http.req" && msg.type !== "http.req.end") return;
+      const { gatewayId, reqId } = msg;
+      await relay.publishOut(gatewayId, { type: "http.res", reqId, leaseGen: 1, status: 204, headers: [] });
+    });
+
+    /** A body whose pieces, and then its end, each take a second to come. */
+    const bodyOf = (...pieces: Uint8Array[]) =>
+      new ReadableStream<Uint8Array>(
+        {
+          pull(controller) {
+            passASecond();
+            const piece = pieces.shift();
+            if (piece) controller.enqueue(piece);
+            else controller.close();
+          },
+        },
+        { highWaterMark: 0 },
+      );
+    const upload = bodyOf(new Uint8Array(RELAY_CHUNK_BYTES), new Uint8Array(RELAY_CHUNK_BYTES));
+    for (const body of [undefined, bodyOf(new Uint8Array(1)), upload]) {
+      const init = { method: body ? "POST" : "GET", body, duplex: "half" } as RequestInit;
+      await handleFetchRequest(gateway, new Request("https://chat.example.com/api/setup", init));
+    }
+
+    const dates = relay.publishedIn.flatMap((msg) => ("sentAt" in msg ? [[msg.type, msg.sentAt / 1_000]] : []));
+    expect(dates).toEqual([
+      ["http.req", 0],
+      ["http.req", 3],
+      ["http.req.start", 7],
+      ["http.req.end", 7],
+    ]);
+  });
+
   it("enforces maxBodyBytes and rejects oversized POST requests with 413", async () => {
     const relay = new InMemoryRelay();
     const gateway = new EmberHttpGateway({ relay, maxBodyBytes: 64 });
