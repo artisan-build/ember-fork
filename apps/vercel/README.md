@@ -25,3 +25,9 @@ Redis stores inline and only asks for `EMBER_SETUP_PASSWORD`.
 | `REDIS_URL` (or `KV_URL`) | Upstash Redis Marketplace | Auto-injected (`KV_URL` is accepted automatically as a fallback). |
 | `BLOB_STORE_ID` + Vercel OIDC | Private Vercel Blob | Auto-injected (`VERCEL_OIDC_TOKEN` in Functions, `VERCEL_OIDC_TOKEN_FILE` in Daemon). `BLOB_READ_WRITE_TOKEN` is also supported if running outside Vercel. |
 | `SESSION_SECRET` | Optional | Auto-generated (32 random bytes) and persisted in Private Vercel Blob (`__system/session-secret`) on first boot when omitted. Set explicitly to override. |
+
+## Updating
+
+Each production deployment replaces the Daemon, and only one runs at a time. For the two or three
+seconds between them, tabs lose their connection and get it back by themselves, and whatever else is
+asked of Ember waits for the new one.

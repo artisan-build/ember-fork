@@ -1003,6 +1003,18 @@ describe("EmberVercelDaemon behind its gateways", () => {
     return `127.0.0.1:${(server.address() as AddressInfo).port}`;
   }
 
+  /** The address of a lease that one Daemon after another can hold. */
+  function sharedLease(): string {
+    const tmpDir = mkdtempSync(path.join(os.tmpdir(), "ember-vercel-lease-"));
+    cleanups.push(() => rmSync(tmpDir, { recursive: true, force: true }));
+    return pathToFileURL(path.join(tmpDir, "lease.db")).href;
+  }
+
+  async function save(address: string): Promise<string> {
+    const response = await fetch(`http://${address}/api/profile`, { method: "PUT", body: "{}" });
+    return `${response.status} ${await response.text()}`;
+  }
+
   async function openSocket(address: string): Promise<{ ws: WebSocket; closed: Promise<number> }> {
     const ws = new WebSocket(`ws://${address}/api/rooms/room/socket`);
     const closed = new Promise<number>((resolve) => ws.once("close", resolve));
@@ -1068,9 +1080,7 @@ describe("EmberVercelDaemon behind its gateways", () => {
 
   it("has tabs reconnect when its gateway heard neither the last Daemon go nor this one start", async () => {
     const relay = new InMemoryRelay();
-    const tmpDir = mkdtempSync(path.join(os.tmpdir(), "ember-vercel-unheard-"));
-    cleanups.push(() => rmSync(tmpDir, { recursive: true, force: true }));
-    const leaseUrl = pathToFileURL(path.join(tmpDir, "lease.db")).href;
+    const leaseUrl = sharedLease();
     const last = await startDaemon(relay, intoTheRoom, leaseUrl);
     const address = await startGateways(relay);
     const before = await openSocket(address);
@@ -1119,5 +1129,72 @@ describe("EmberVercelDaemon behind its gateways", () => {
     });
     await socket;
     expect(opened).toBe(1);
+  });
+
+  it("opens a socket that the last Daemon was opening as it stopped", async () => {
+    const relay = new InMemoryRelay();
+    const leaseUrl = sharedLease();
+    let asked = 0;
+    const last = await startDaemon(
+      relay,
+      async (request, env) => {
+        asked++;
+        await vi.waitFor(() => expect(last.isHealthy).toBe(false));
+        return await intoTheRoom(request, env);
+      },
+      leaseUrl,
+    );
+    const socket = openSocket(await startGateways(relay));
+    await vi.waitFor(() => expect(asked).toBe(1));
+    await last.shutdown();
+
+    await startDaemon(relay, intoTheRoom, leaseUrl);
+    const { ws } = await socket;
+    await new Promise((resolve) => setTimeout(resolve, 100));
+    expect(ws.readyState).toBe(WebSocket.OPEN);
+  });
+
+  it("makes a change asked for after the last Daemon stopped and before this one began, and no other", async () => {
+    const relay = new InMemoryRelay();
+    const leaseUrl = sharedLease();
+    const last = await startDaemon(relay, () => new Response("by the last"), leaseUrl);
+    const address = await startGateways(relay);
+    expect(await save(address)).toBe("200 by the last");
+    await last.shutdown();
+    const saving = save(address);
+    await vi.waitFor(() => expect(relay.publishedIn).toHaveLength(2));
+
+    let changes = 0;
+    await startDaemon(relay, () => new Response(`by the next, ${++changes}`), leaseUrl);
+    expect(await saving).toBe("200 by the next, 1");
+    expect(await save(address)).toBe("200 by the next, 2");
+  });
+
+  it("answers for a change it was making as it stopped", async () => {
+    const relay = new InMemoryRelay();
+    let making = false;
+    const daemon = await startDaemon(relay, async () => {
+      making = true;
+      await vi.waitFor(() => expect(daemon.isHealthy).toBe(false));
+      return new Response("made");
+    });
+    const saving = save(await startGateways(relay));
+    await vi.waitFor(() => expect(making).toBe(true));
+    await daemon.shutdown();
+    expect(await saving).toBe("200 made");
+  });
+
+  it("ends an upload it won't hear the rest of, rather than leave it waiting", async () => {
+    const relay = new InMemoryRelay();
+    const daemon = await startDaemon(relay, async (request) => new Response(await request.text()));
+    const address = await startGateways(relay);
+
+    const upload = http.request(`http://${address}/file`, { method: "PUT" });
+    const answered = new Promise<number>((resolve) => upload.once("response", (res) => resolve(res.statusCode!)));
+    upload.write(Buffer.alloc(RELAY_CHUNK_BYTES * 2));
+    await vi.waitFor(() => expect(relay.publishedIn.some((msg) => msg.type === "http.req.chunk")).toBe(true));
+    await daemon.shutdown();
+    expect(await answered).toBe(502);
+    upload.destroy();
   });
 });

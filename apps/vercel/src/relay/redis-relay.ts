@@ -4,6 +4,7 @@ import {
   CONTROL_CHANNEL,
   STREAM_IN,
   dedupKeyOf,
+  leftOffKeyOf,
   pubsubOf,
   seqKeyOf,
   streamOutOf,
@@ -15,6 +16,8 @@ import {
 const STREAM_MAXLEN = 20_000;
 const GATEWAY_OUT_TTL_SEC = 86_400;
 const PUBLISH_DEDUP_TTL_SEC = 300;
+/** A gateway gives up on a request after 25 seconds, so there's no use in answering one much older. */
+const LEFT_OFF_TTL_SEC = 20;
 const CLOSE_QUIT_TIMEOUT_MS = 2_000;
 const LISTEN_RETRY_MIN_MS = 250;
 const LISTEN_RETRY_MAX_MS = 10_000;
@@ -78,14 +81,20 @@ export interface ConsumeOptions {
   readonly onReady?: () => void;
 }
 
+export interface ConsumeInOptions extends ConsumeOptions {
+  /** The Daemon's lease generation. It reads on from where the one before it left off, if that was a moment ago. */
+  readonly leaseGen?: number;
+}
+
 export interface EmberRelay {
   publishIn(msg: RelayInEnvelope): Promise<string>;
   publishOut(gatewayId: string, msg: RelayOutEnvelope): Promise<string>;
   publishControl(msg: ControlEnvelope): Promise<void>;
+  /** Resolves after `signal` aborts, once the Daemon of the next `leaseGen` can read on from there. */
   consumeIn(
     signal: AbortSignal,
     onMessage: (msg: RelayInEnvelope, streamId: string) => Promise<void> | void,
-    options?: ConsumeOptions,
+    options?: ConsumeInOptions,
   ): Promise<void>;
   consumeOut(
     gatewayId: string,
@@ -244,9 +253,19 @@ export class RedisRelay implements EmberRelay {
   async consumeIn(
     signal: AbortSignal,
     onMessage: (msg: RelayInEnvelope, streamId: string) => Promise<void> | void,
-    options?: ConsumeOptions,
+    options: ConsumeInOptions = {},
   ): Promise<void> {
-    await this.#consumeStream<RelayInEnvelope>(STREAM_IN, "$", signal, onMessage, options);
+    const { leaseGen } = options;
+    const leftOffAt = await this.#consumeStream<RelayInEnvelope>(
+      STREAM_IN,
+      async () =>
+        (leaseGen === undefined ? null : await this.#pub.get(leftOffKeyOf(STREAM_IN, leaseGen - 1))) ?? "$",
+      signal,
+      onMessage,
+      options,
+    );
+    if (leaseGen === undefined || leftOffAt === null) return;
+    await this.#pub.set(leftOffKeyOf(STREAM_IN, leaseGen), leftOffAt, "EX", LEFT_OFF_TTL_SEC);
   }
 
   async consumeOut(
@@ -259,7 +278,7 @@ export class RedisRelay implements EmberRelay {
     // published while SUBSCRIBE establishes are never missed.
     await this.#consumeStream<RelayOutEnvelope>(
       streamOutOf(gatewayId),
-      "0-0",
+      async () => "0-0",
       signal,
       onMessage,
       options,
@@ -337,16 +356,17 @@ export class RedisRelay implements EmberRelay {
     });
   }
 
+  /** Answers the ID it had read up to when `signal` aborted, or null if it never got to listen. */
   async #consumeStream<T>(
     streamKey: string,
-    startId: "$" | "0-0",
+    findStartId: () => Promise<string>,
     signal: AbortSignal,
     onMessage: (msg: T, streamId: string) => Promise<void> | void,
     options?: ConsumeOptions,
-  ): Promise<void> {
+  ): Promise<string | null> {
     if (signal.aborted) {
       options?.onReady?.();
-      return;
+      return null;
     }
 
     const sub = createRedisConnection(this.#redisUrl, `ps:${streamKey}`);
@@ -390,6 +410,7 @@ export class RedisRelay implements EmberRelay {
               let readCount = 0;
               for (const [, entries] of reply) {
                 for (const [id, fields] of entries) {
+                  if (signal.aborted) return;
                   readCount += 1;
                   if (compareStreamId(id, cursor) <= 0) continue;
                   cursor = id;
@@ -483,9 +504,12 @@ export class RedisRelay implements EmberRelay {
       signal.addEventListener("abort", cleanup, { once: true });
 
       void listenUntilHeard(`init:${streamKey}`, signal, async () => {
-        // Anchor tail cursor BEFORE subscribing so any publish during SUBSCRIBE
+        // Anchor the cursor BEFORE subscribing so any publish during SUBSCRIBE
         // is captured by the initial drainStream() with zero race window.
-        if (startId === "$") {
+        const startId = await findStartId();
+        if (startId !== "$") {
+          cursor = startId;
+        } else {
           const latest = (await this.#pub.xrevrange(streamKey, "+", "-", "COUNT", 1)) as
             | [string, string[]][]
             | null;
@@ -512,6 +536,7 @@ export class RedisRelay implements EmberRelay {
         drainStream();
       });
     });
+    return initialized ? cursor : null;
   }
 
   async close(): Promise<void> {
@@ -564,6 +589,7 @@ export class InMemoryRelay implements EmberRelay {
   #inSeq = 0;
   readonly #inStream: StoredStreamEntry<RelayInEnvelope>[] = [];
   readonly #inConsumers = new Set<StreamConsumer<RelayInEnvelope>>();
+  readonly #inLeftOffAt = new Map<number, number>();
 
   readonly #outSeqs = new Map<string, number>();
   readonly #outStreams = new Map<string, StoredStreamEntry<RelayOutEnvelope>[]>();
@@ -640,25 +666,29 @@ export class InMemoryRelay implements EmberRelay {
   async consumeIn(
     signal: AbortSignal,
     onMessage: (msg: RelayInEnvelope, streamId: string) => Promise<void> | void,
-    options?: ConsumeOptions,
+    options: ConsumeInOptions = {},
   ): Promise<void> {
+    const { leaseGen, onReady } = options;
     if (signal.aborted) {
-      options?.onReady?.();
+      onReady?.();
       return;
     }
+    const leftOffAt = leaseGen === undefined ? undefined : this.#inLeftOffAt.get(leaseGen - 1);
     const consumer: StreamConsumer<RelayInEnvelope> = {
-      // Tail semantics ("$"): only receive entries published after subscription starts.
-      expectedSeq: this.#inSeq + 1,
+      // Tail semantics ("$") unless the last Daemon left off: only receive entries published from now on.
+      expectedSeq: (leftOffAt ?? this.#inSeq) + 1,
       chain: Promise.resolve(),
       signal,
       onMessage,
     };
     this.#inConsumers.add(consumer);
-    options?.onReady?.();
+    onReady?.();
+    this.#deliverFromStream(this.#inStream, consumer);
 
     await new Promise<void>((resolve) => {
       const cleanup = () => {
         this.#inConsumers.delete(consumer);
+        if (leaseGen !== undefined) this.#inLeftOffAt.set(leaseGen, consumer.expectedSeq - 1);
         resolve();
       };
       if (signal.aborted) {

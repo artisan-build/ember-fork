@@ -6,6 +6,7 @@ import {
   headersToPairs,
   isBodylessStatus,
   isValidWireCloseCode,
+  leftOffKeyOf,
   pairsToHeaders,
   truncateCloseReason,
   writeHeaderPairsToResponse,
@@ -45,9 +46,28 @@ class RefusingRedis extends EventEmitter {
   disconnect(): void {}
 }
 
+/** A Redis that holds one stream, `ember:in`, and some keys. */
+class StreamingRedis extends EventEmitter {
+  static keys = new Map<string, string>();
+  static entries: [id: string, fields: string[]][] = [];
+
+  subscribe = async () => 1;
+  get = async (key: string) => StreamingRedis.keys.get(key) ?? null;
+  set = async (key: string, value: string) => void StreamingRedis.keys.set(key, value);
+  xrevrange = async () => StreamingRedis.entries.slice(-1);
+  xread = async (...args: [...unknown[], after: string]) => {
+    const newer = StreamingRedis.entries.filter(([id]) => compareStreamId(id, args.at(-1) as string) > 0);
+    return newer.length > 0 ? [["ember:in", newer]] : null;
+  };
+  defineCommand(): void {}
+  disconnect(): void {}
+}
+
+let redisClass: typeof RefusingRedis | typeof StreamingRedis = RefusingRedis;
+
 vi.mock("ioredis", () => ({
   get Redis() {
-    return RefusingRedis;
+    return redisClass;
   },
 }));
 
@@ -310,5 +330,27 @@ describe("relay/RedisRelay", () => {
     await vi.waitFor(() => expect(heard.sort()).toEqual(["host.started", "ws.heartbeat"]));
     listening.abort();
     refusals.mockRestore();
+  });
+
+  it("has a Daemon read on from where the one before it stopped, and only that one", async () => {
+    redisClass = StreamingRedis;
+    const relay = new RedisRelay("redis://redis.test");
+    const add = (n: number) => StreamingRedis.entries.push([`${n}-0`, ["s", String(n), "p", `{"reqId":"${n}"}`]]);
+    [1, 2, 3, 4].forEach(add);
+    StreamingRedis.keys.set(leftOffKeyOf("ember:in", 6), "1-0");
+
+    const hearUntil = async (leaseGen: number, last: string, onReady?: () => void) => {
+      const listening = new AbortController();
+      const heard: string[] = [];
+      const hear = (msg: RelayInEnvelope) => {
+        heard.push((msg as { reqId: string }).reqId);
+        if (heard.at(-1) === last) listening.abort();
+      };
+      await relay.consumeIn(listening.signal, hear, { leaseGen, ...(onReady ? { onReady } : {}) });
+      return heard;
+    };
+    expect(await hearUntil(7, "3")).toEqual(["2", "3"]);
+    expect(await hearUntil(8, "4")).toEqual(["4"]);
+    expect(await hearUntil(10, "5", () => add(5))).toEqual(["5"]);
   });
 });

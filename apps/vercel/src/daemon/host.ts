@@ -109,6 +109,8 @@ export class EmberVercelDaemon {
   readonly #activeRequests = new Map<string, ActiveHttpRequest>();
   readonly #activeSockets = new Map<string, ActiveWsBridge>();
   readonly #inFlight = new Set<Promise<void>>();
+  /** Settles once the next Daemon can read on from where this one stopped. */
+  #consuming: Promise<void> = Promise.resolve();
 
   #ready = false;
   #stopping = false;
@@ -160,11 +162,11 @@ export class EmberVercelDaemon {
     }
 
     await new Promise<void>((resolve, reject) => {
-      void this.#relay
-        .consumeIn(this.#consumeAbort.signal, (msg) => this.#onRelayIn(msg), {
-          onReady: resolve,
-        })
-        .then(resolve, reject);
+      this.#consuming = this.#relay.consumeIn(this.#consumeAbort.signal, (msg) => this.#onRelayIn(msg), {
+        leaseGen: lease.generation,
+        onReady: resolve,
+      });
+      this.#consuming.then(resolve, reject);
     });
 
     if (this.#stopping) {
@@ -200,11 +202,12 @@ export class EmberVercelDaemon {
     this.#shutdownPromise = (async () => {
       const leaseGen = this.#leaseManager.currentLease?.generation ?? 0;
 
-      // Abort active HTTP request/SSE streams and close active incoming body streams.
-      // Any response that already sent headers will publish a terminal `http.res.abort`
-      // so gateways immediately close SSE/chunked downloads instead of hanging.
+      // Abort active HTTP request/SSE streams and close active incoming body streams, each with a
+      // terminal `http.res.abort` so gateways immediately end the request instead of hanging.
+      // One that's all here but not yet answered still gets its answer, within the drain budget.
       const streamAbortPromises: Promise<void>[] = [];
       for (const req of this.#activeRequests.values()) {
+        if (req.bodyClosed && !req.headersSent) continue;
         req.abort.abort();
         if (req.bodyController && !req.bodyClosed) {
           req.bodyClosed = true;
@@ -214,7 +217,7 @@ export class EmberVercelDaemon {
             // Stream already closed.
           }
         }
-        if (req.headersSent && !req.streamEnded && !req.abortSent) {
+        if (!req.streamEnded && !req.abortSent) {
           const gen = req.leaseGen > 0 ? req.leaseGen : leaseGen;
           if (gen > 0) {
             req.abortSent = true;
@@ -233,7 +236,8 @@ export class EmberVercelDaemon {
         }
       }
 
-      // Close active WebSockets cleanly: send 1012 to browsers and 1001 to DOs.
+      // Close active WebSockets cleanly: send 1012 to browsers and 1001 to DOs. Those not open yet
+      // are left for their gateways to ask the next Daemon for.
       const socketDrainPromises: Promise<void>[] = [];
       for (const entry of [...this.#activeSockets.values()]) {
         if (entry.sweepTimer !== null) {
@@ -242,7 +246,7 @@ export class EmberVercelDaemon {
         }
         entry.dropQueuedSends = true;
         this.#activeSockets.delete(entry.socketId);
-        if (!entry.serverClosed && leaseGen > 0) {
+        if (!entry.serverClosed && entry.handle !== null && leaseGen > 0) {
           entry.serverClosed = true;
           entry.sendChain = entry.sendChain
             .then(() =>
@@ -268,6 +272,7 @@ export class EmberVercelDaemon {
 
       // Wait for in-flight HTTP/WS handlers, stream aborts, and socket send chains within drain budget.
       const pendingWork = Promise.allSettled([
+        this.#consuming,
         ...this.#inFlight,
         ...streamAbortPromises,
         ...socketDrainPromises,
