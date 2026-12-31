@@ -218,7 +218,7 @@ export async function runSetupAndProvisioning(
   let reusedFromCache = 0;
 
   if (cached && cached.users.length > 0) {
-    await runner.check(
+    const validated = await runner.check(
       "Phase 1",
       "Fake Users",
       `Validate & reuse cached fake users from --users-file`,
@@ -239,6 +239,10 @@ export async function runSetupAndProvisioning(
         return `reused ${reusedFromCache}/${cached.users.length} active cached user sessions`;
       },
     );
+    // Going on would make everyone anew and save them in place of the cached users.
+    if (!validated) {
+      throw new Error("Cannot tell which cached fake users are still signed in");
+    }
   }
 
   const deficit = Math.max(0, neededPoolUsers - users.length);

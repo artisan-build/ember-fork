@@ -453,10 +453,8 @@ export async function runFeatureMatrix(
   let wsWorkspaceB!: WorkspaceSocket;
 
   await runner.check("Phase 2", "3. Realtime WS", "Local ping/pong fast-path + presence join/leave + workspace presence", async () => {
-    const openedWsA = await client.openWorkspaceSocket(userA.session);
-    const openedWsB = await client.openWorkspaceSocket(userB.session);
-    wsWorkspaceA = openedWsA.socket;
-    wsWorkspaceB = openedWsB.socket;
+    ({ socket: wsWorkspaceA } = await client.openWorkspaceSocket(userA.session));
+    ({ socket: wsWorkspaceB } = await client.openWorkspaceSocket(userB.session));
 
     const wsPingMs = await wsWorkspaceA.ping();
     wsWorkspaceA.send({ type: "presence.active", active: true });
@@ -1206,15 +1204,19 @@ export async function runFeatureMatrix(
 
     await runner.check("Phase 2", "9. Moderation & Safety", "Block/unblock user triggers blocks.changed and refuses new DM (403)", async () => {
       const { socket: wsD } = await client.openWorkspaceSocket(userD.session);
+      const asBlock = (method: "POST" | "DELETE") =>
+        client.request(`/api/users/${encodeURIComponent(userE.session.user.id)}/block`, {
+          method,
+          session: userD.session,
+          expected: [200],
+        });
+      let blocking = false;
       try {
         const blockWaiter = wsD.waitFor(
           (f) => f.type === "blocks.changed" && f.blocks.userIds.includes(userE.session.user.id),
         );
-        await client.request(`/api/users/${encodeURIComponent(userE.session.user.id)}/block`, {
-          method: "POST",
-          session: userD.session,
-          expected: [200],
-        });
+        blocking = true;
+        await asBlock("POST");
         await blockWaiter;
 
         // userE cannot start a brand-new group DM including userD while blocked
@@ -1230,11 +1232,8 @@ export async function runFeatureMatrix(
         await refusedDm.text();
 
         // Unblock -> new group DM now succeeds
-        await client.request(`/api/users/${encodeURIComponent(userE.session.user.id)}/block`, {
-          method: "DELETE",
-          session: userD.session,
-          expected: [200],
-        });
+        await asBlock("DELETE");
+        blocking = false;
         const { data: createdDm } = await client.json<{ room: DirectRoom }>(
           "/api/directs",
           "POST",
@@ -1247,6 +1246,8 @@ export async function runFeatureMatrix(
           expected: [204],
         });
       } finally {
+        // The next run with the same --users-file would find them still blocked.
+        if (blocking) await asBlock("DELETE").catch(() => {});
         wsD.close();
       }
     });
