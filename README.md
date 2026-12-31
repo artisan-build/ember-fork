@@ -247,7 +247,7 @@ it's yours. Slack's plans are as [slack.com/pricing](https://slack.com/pricing) 
 
 | | Ember | Slack |
 |---|---|---|
-| **Price** | Free and open source. You pay Cloudflare $0, or $5 a month for the whole account, or about $45 a month on Vercel | Free plan, or $7.25 (Pro) or $15 (Business+) per person a month, billed annually |
+| **Price** | Free and open source. You pay Cloudflare $0, or $5 a month for the whole account. On Vercel, a team of 25 pays about $45 a month | Free plan, or $7.25 (Pro) or $15 (Business+) per person a month, billed annually |
 | **Message history** | Everything, for as long as you keep it | Free: the last 90 days, and messages are deleted after a year. Paid plans: everything |
 | **Where it runs** | Your Cloudflare or Vercel account, or a machine of your own, on Node | Slack's cloud |
 | **Source code** | MIT license, on GitHub | Closed |
