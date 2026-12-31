@@ -34,8 +34,13 @@ import { EmberVercelDaemon, createVercelHostInfo } from "./host.ts";
 
 /** Private Vercel Blob pathname for an auto-bootstrapped `SESSION_SECRET` (kept outside Turso). */
 export const SESSION_SECRET_BLOB_KEY = `${SYSTEM_BLOB_PREFIX}session-secret`;
+/** And for the auto-bootstrapped key pair that signs push notifications, as JSON. */
+export const VAPID_KEYS_BLOB_KEY = `${SYSTEM_BLOB_PREFIX}vapid-keys`;
 const BOOTSTRAPPED_SESSION_SECRET_RE = /^[0-9a-f]{64}$/;
-const MAX_SESSION_SECRET_BLOB_BYTES = 4_096;
+/** A P-256 public key's uncompressed point, and a private key's scalar, in URL-safe Base64. */
+const VAPID_PUBLIC_KEY_RE = /^[\w-]{87}$/;
+const VAPID_PRIVATE_KEY_RE = /^[\w-]{43}$/;
+const MAX_STORED_SECRET_BYTES = 4_096;
 
 /** How long starting can take before `/health` fails, which has Vercel restart the daemon. */
 const DEFAULT_STARTUP_LIMIT_MS = 10 * 60_000;
@@ -120,6 +125,7 @@ function parsePortEnv(env: NodeJS.ProcessEnv, name: string, fallback: number): n
 async function readBoundedStreamText(
   stream: ReadableStream<Uint8Array>,
   maxBytes: number,
+  name: string,
 ): Promise<string> {
   const reader = stream.getReader();
   const chunks: Uint8Array[] = [];
@@ -132,7 +138,7 @@ async function readBoundedStreamText(
       total += bytes.byteLength;
       if (total > maxBytes) {
         await reader.cancel("payload_too_large").catch(() => {});
-        throw new Error(`Persisted SESSION_SECRET exceeds maximum size of ${maxBytes} bytes.`);
+        throw new Error(`Persisted ${name} exceeds maximum size of ${maxBytes} bytes.`);
       }
       chunks.push(bytes);
     }
@@ -148,13 +154,82 @@ async function readBoundedStreamText(
   return new TextDecoder().decode(merged);
 }
 
-export interface ResolveSessionSecretOptions {
+export interface ResolveSecretOptions {
   readonly env: NodeJS.ProcessEnv;
   readonly backend: VercelBlobBackend;
   readonly client: Client;
   readonly leaseManager: LeaseManager;
+}
+
+export interface ResolveSessionSecretOptions extends ResolveSecretOptions {
   /** Optional CSPRNG override for deterministic tests. */
   readonly generateSecret?: () => string;
+}
+
+/** A secret that the Daemon can make for itself: the settings it stands in for, and where and how it's kept. */
+interface StoredSecret {
+  readonly name: string;
+  readonly pathname: string;
+  readonly contentType: string;
+  readonly isValid: (text: string) => boolean;
+  readonly generate: () => Promise<string> | string;
+}
+
+/**
+ * Loads `secret` from Private Vercel Blob, or generates and persists it under the single-writer
+ * lease the first time it's needed. A persisted one is never replaced, not even an invalid one.
+ */
+async function loadOrBootstrapSecret(
+  secret: StoredSecret,
+  { backend, client, leaseManager }: ResolveSecretOptions,
+): Promise<string> {
+  const { name, pathname } = secret;
+  const readPersisted = async (): Promise<string | null> => {
+    const headInfo = await backend.head(pathname, { abortSignal: leaseManager.signal });
+    if (headInfo === null) {
+      return null;
+    }
+    const stream = await backend.openStream(headInfo.url, undefined, leaseManager.signal);
+    const raw = (await readBoundedStreamText(stream, MAX_STORED_SECRET_BYTES, name)).trim();
+    if (!secret.isValid(raw)) {
+      throw new Error(
+        `Persisted ${name} at "${pathname}" is invalid or truncated; set ${name} explicitly.`,
+      );
+    }
+    return raw;
+  };
+
+  const existing = await readPersisted();
+  if (existing !== null) {
+    return existing;
+  }
+
+  await leaseManager.assertLeaseHeld(client);
+  const generated = (await secret.generate()).trim();
+  if (!secret.isValid(generated)) {
+    throw new Error(`Generated ${name} is invalid.`);
+  }
+
+  try {
+    await backend.put(pathname, new TextEncoder().encode(generated), {
+      contentType: secret.contentType,
+      allowOverwrite: false,
+      abortSignal: leaseManager.signal,
+    });
+    return generated;
+  } catch (error) {
+    if (leaseManager.signal.aborted) {
+      throw new StaleLeaseError(`Lease lost while persisting ${name}`);
+    }
+    if (isBlobAlreadyExistsError(error)) {
+      const raced = await readPersisted();
+      if (raced !== null) {
+        return raced;
+      }
+      throw new Error(`${name} at "${pathname}" already exists but could not be read back.`);
+    }
+    throw error;
+  }
 }
 
 /**
@@ -170,61 +245,70 @@ export async function resolveOrBootstrapSessionSecret(
   if (explicit) {
     return explicit;
   }
-
-  const readPersisted = async (): Promise<string | null> => {
-    const headInfo = await options.backend.head(SESSION_SECRET_BLOB_KEY, {
-      abortSignal: options.leaseManager.signal,
-    });
-    if (headInfo === null) {
-      return null;
-    }
-    const stream = await options.backend.openStream(
-      headInfo.url,
-      undefined,
-      options.leaseManager.signal,
-    );
-    const raw = (await readBoundedStreamText(stream, MAX_SESSION_SECRET_BLOB_BYTES)).trim();
-    if (!BOOTSTRAPPED_SESSION_SECRET_RE.test(raw)) {
-      throw new Error(
-        `Persisted SESSION_SECRET at "${SESSION_SECRET_BLOB_KEY}" is invalid or truncated; set SESSION_SECRET explicitly.`,
-      );
-    }
-    return raw;
-  };
-
-  const existing = await readPersisted();
-  if (existing !== null) {
-    return existing;
-  }
-
-  await options.leaseManager.assertLeaseHeld(options.client);
-  const generated = (options.generateSecret?.() ?? randomBytes(32).toString("hex")).trim();
-  if (!BOOTSTRAPPED_SESSION_SECRET_RE.test(generated)) {
-    throw new Error("Generated SESSION_SECRET must be 64 lowercase hex characters.");
-  }
-
-  try {
-    await options.backend.put(SESSION_SECRET_BLOB_KEY, new TextEncoder().encode(generated), {
+  return loadOrBootstrapSecret(
+    {
+      name: "SESSION_SECRET",
+      pathname: SESSION_SECRET_BLOB_KEY,
       contentType: "text/plain; charset=utf-8",
-      allowOverwrite: false,
-      abortSignal: options.leaseManager.signal,
-    });
-    return generated;
-  } catch (error) {
-    if (options.leaseManager.signal.aborted) {
-      throw new StaleLeaseError("Lease lost while persisting SESSION_SECRET");
-    }
-    if (isBlobAlreadyExistsError(error)) {
-      const raced = await readPersisted();
-      if (raced !== null) {
-        return raced;
-      }
-      throw new Error(
-        `SESSION_SECRET at "${SESSION_SECRET_BLOB_KEY}" already exists but could not be read back.`,
-      );
-    }
-    throw error;
+      isValid: (text) => BOOTSTRAPPED_SESSION_SECRET_RE.test(text),
+      generate: options.generateSecret ?? (() => randomBytes(32).toString("hex")),
+    },
+    options,
+  );
+}
+
+/** The key pair that signs push notifications (VAPID, RFC 8292), as the Worker's settings. */
+interface VapidKeyVars {
+  readonly VAPID_PUBLIC_KEY: string;
+  readonly VAPID_PRIVATE_KEY: string;
+}
+
+/** A new pair, as `pnpm vapid:keys` makes one. */
+async function generateVapidKeys(): Promise<VapidKeyVars> {
+  const { publicKey, privateKey } = await crypto.subtle.generateKey(
+    { name: "ECDSA", namedCurve: "P-256" },
+    true,
+    ["sign", "verify"],
+  );
+  const point = Buffer.from(await crypto.subtle.exportKey("raw", publicKey));
+  const { d } = await crypto.subtle.exportKey("jwk", privateKey);
+  return { VAPID_PUBLIC_KEY: point.toString("base64url"), VAPID_PRIVATE_KEY: d! };
+}
+
+function parseVapidKeys(text: string): VapidKeyVars | null {
+  try {
+    const { VAPID_PUBLIC_KEY = "", VAPID_PRIVATE_KEY = "" } = JSON.parse(text) as Partial<VapidKeyVars>;
+    const valid =
+      VAPID_PUBLIC_KEY_RE.test(VAPID_PUBLIC_KEY) && VAPID_PRIVATE_KEY_RE.test(VAPID_PRIVATE_KEY);
+    return valid ? { VAPID_PUBLIC_KEY, VAPID_PRIVATE_KEY } : null;
+  } catch {
+    return null;
   }
+}
+
+/**
+ * Loads/bootstraps the key pair that signs push notifications in Private Vercel Blob at
+ * `__system/vapid-keys`, as Deploy to Cloudflare's first deploy makes one, so that they work without
+ * anyone making keys. Browsers subscribe with the public key, so another pair would lose every
+ * subscription. Answers none when `env` gives either key: both are then the deployer's to set.
+ */
+export async function resolveOrBootstrapVapidKeys(
+  options: ResolveSecretOptions,
+): Promise<VapidKeyVars | null> {
+  if (options.env["VAPID_PUBLIC_KEY"]?.trim() || options.env["VAPID_PRIVATE_KEY"]?.trim()) {
+    return null;
+  }
+  const stored = await loadOrBootstrapSecret(
+    {
+      name: "VAPID_PUBLIC_KEY and VAPID_PRIVATE_KEY",
+      pathname: VAPID_KEYS_BLOB_KEY,
+      contentType: "application/json",
+      isValid: (text) => parseVapidKeys(text) !== null,
+      generate: async () => JSON.stringify(await generateVapidKeys()),
+    },
+    options,
+  );
+  return parseVapidKeys(stored);
 }
 
 export interface StartDaemonProcessOptions {
@@ -232,6 +316,8 @@ export interface StartDaemonProcessOptions {
   readonly migrations?: readonly D1Migration[];
   readonly searchMigrations?: readonly D1Migration[];
   readonly env?: NodeJS.ProcessEnv;
+  /** Which copy of Ember on GitHub the build is of, as the Worker's settings, for those `env` doesn't give. */
+  readonly copyVars?: Readonly<Record<string, string>>;
   readonly healthPort?: number;
   /** How long starting can take before `/health` fails (defaults to 10 minutes). */
   readonly startupLimitMs?: number;
@@ -260,7 +346,7 @@ export interface RunningDaemonProcess {
  * 3. Runs idempotent Ember main + FTS5 search migrations under the lease fence
  * 4. Preloads durable DO KV/alarm state from Turso
  * 5. Configures Private Vercel Blob `FileStore` + `DirectUploadPlanner`
- * 6. Resolves `SESSION_SECRET` (from env or Private Vercel Blob bootstrap)
+ * 6. Resolves `SESSION_SECRET` and the push notification keys (from env or Private Vercel Blob bootstrap)
  * 7. Instantiates `@ember/node-host` with `VERCEL_HOST_INFO` and bundled `web-dist`
  * 8. Starts `EmberVercelDaemon` relay consumer and announces `host.started`.
  */
@@ -423,11 +509,16 @@ export async function startDaemonProcess(
           ...(readOidcTokenFile ? { getOidcToken: readOidcTokenFile } : {}),
           ...(blobApiUrl ? { apiUrl: blobApiUrl } : {}),
         });
-    const sessionSecret = await resolveOrBootstrapSessionSecret({
-      env,
-      backend,
-      client: mainClient,
-      leaseManager,
+    const secrets = { env, backend, client: mainClient, leaseManager };
+    const sessionSecret = await resolveOrBootstrapSessionSecret(secrets);
+    // Chat matters more than its push notifications, which stay off until the next start without a pair.
+    const vapidKeys = await resolveOrBootstrapVapidKeys(secrets).catch((error: unknown) => {
+      if (error instanceof StaleLeaseError) throw error;
+      console.error(
+        "[ember:daemon] push notifications are off:",
+        error instanceof Error ? error.message : String(error),
+      );
+      return null;
     });
     const files = new VercelBlobFileStore({
       backend,
@@ -437,7 +528,11 @@ export async function startDaemonProcess(
     const directUploads = new VercelBlobDirectUploadPlanner({ fileStore: files });
 
     const assets = createAssetFetcher({ dir: webDistDir });
-    const vars = collectPassthroughEnvVars(env, sessionSecret);
+    const vars = {
+      ...options.copyVars,
+      ...collectPassthroughEnvVars(env, sessionSecret),
+      ...vapidKeys,
+    };
     const hostInfo = createVercelHostInfo(env["VERCEL_DASHBOARD_URL"]);
 
     const nodeHost = await createNodeHost({

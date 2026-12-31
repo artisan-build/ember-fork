@@ -3,6 +3,7 @@ import { cpSync, existsSync, mkdirSync, readFileSync, rmSync, statSync, writeFil
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { build } from "esbuild";
+import { addWorkflowNotice, copyOnGitHub, copyVars } from "./copy-on-github.ts";
 
 const SCRIPTS_DIR = path.dirname(fileURLToPath(import.meta.url));
 const VERCEL_APP_DIR = path.resolve(SCRIPTS_DIR, "..");
@@ -58,6 +59,7 @@ startDaemonProcess({
   migrations: mainMigrations,
   searchMigrations,
   webDistDir: process.env["EMBER_WEB_DIST_DIR"]?.trim() || defaultWebDist,
+  copyVars: __EMBER_COPY_VARS__,
 })
   .then((running) => {
     console.log(
@@ -202,6 +204,7 @@ function stageStaticAssets(speedInsightsAsset) {
 }
 
 async function main() {
+  const copy = copyOnGitHub(process.env);
   mkdirSync(path.dirname(DAEMON_OUTFILE), { recursive: true });
   mkdirSync(GATEWAY_DIST_DIR, { recursive: true });
 
@@ -226,6 +229,9 @@ async function main() {
       banner: {
         js: NODE_ESM_REQUIRE_BANNER,
       },
+      define: {
+        __EMBER_COPY_VARS__: JSON.stringify(copyVars(copy)),
+      },
       plugins: [daemonBundlePlugin],
     }),
     buildGatewayFunction(HTTP_GATEWAY_ENTRY, HTTP_GATEWAY_OUTFILE),
@@ -237,6 +243,8 @@ async function main() {
   console.log(
     `[build-daemon] wrote ${path.relative(REPO_ROOT, DAEMON_OUTFILE)}, ${path.relative(REPO_ROOT, HTTP_GATEWAY_OUTFILE)}, ${path.relative(REPO_ROOT, WS_GATEWAY_OUTFILE)}, ${speedInsightsAsset.scriptPath}`,
   );
+  const notice = addWorkflowNotice(copy);
+  if (notice) console.log(`\n${notice}`);
 }
 
 if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {

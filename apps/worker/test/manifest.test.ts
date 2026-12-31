@@ -35,7 +35,7 @@ describe("Web app manifest", () => {
       start_url: "/",
       display: "standalone",
       scope: "/",
-      description: "A real-time chat app that runs entirely on Cloudflare.",
+      description: "A real-time chat app you host yourself.",
       categories: ["social", "business", "productivity"],
       theme_color: "#ffffff",
       background_color: "#ffffff",

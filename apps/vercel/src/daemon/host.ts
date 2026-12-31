@@ -32,7 +32,8 @@ export function createVercelHostInfo(dashboardUrl?: string): HostInfo {
   const trimmed = dashboardUrl?.trim();
   return {
     name: "Vercel",
-    secretsLocation: "in your Vercel project settings (Settings > Environment Variables)",
+    // Redeploying is part of it: a deployment keeps the values it was made with.
+    secretsLocation: "in your Vercel project settings (Settings > Environment Variables) and redeploy",
     huddlesOnboarding: false,
     customDomainSteps: "generic",
     nativeEmail: false,

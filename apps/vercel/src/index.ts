@@ -145,9 +145,12 @@ export {
 
 export {
   SESSION_SECRET_BLOB_KEY,
+  VAPID_KEYS_BLOB_KEY,
   collectPassthroughEnvVars,
   resolveOrBootstrapSessionSecret,
+  resolveOrBootstrapVapidKeys,
   startDaemonProcess,
+  type ResolveSecretOptions,
   type ResolveSessionSecretOptions,
   type RunningDaemonProcess,
   type StartDaemonProcessOptions,
