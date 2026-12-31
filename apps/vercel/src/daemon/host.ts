@@ -824,6 +824,8 @@ export class EmberVercelDaemon {
   }
 
   #handleWsOpen(msg: Extract<RelayInEnvelope, { type: "ws.open" }>): void {
+    // A gateway asks again once this Daemon says it has started, which it may have heard the first time.
+    if (this.#activeSockets.has(msg.socketId)) return;
     const task = (async () => {
       const lease = this.#leaseManager.currentLease;
       if (lease === null || !this.#leaseManager.isHealthy || this.#stopping) {

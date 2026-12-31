@@ -138,6 +138,8 @@ interface ManagedSocket {
   leaseGen: number;
   ws: WsWebSocket | null;
   upgradedAt: number;
+  /** Asks the Daemon to open the socket, and again if another takes over before it's answered. */
+  readonly publishOpen: () => Promise<unknown>;
   publishedOpen: boolean;
   openTimer: ReturnType<typeof setTimeout> | null;
   cutoffTimer: ReturnType<typeof setTimeout> | null;
@@ -600,6 +602,15 @@ export class EmberWsGateway {
       leaseGen: this.#highestLeaseGen,
       ws: null,
       upgradedAt: 0,
+      publishOpen: () =>
+        this.#relay.publishIn({
+          type: "ws.open",
+          socketId,
+          gatewayId: this.gatewayId,
+          url: parsedUrl.href,
+          headers,
+          sentAt: Date.now(),
+        }),
       publishedOpen: false,
       openTimer: null,
       cutoffTimer: null,
@@ -666,17 +677,7 @@ export class EmberWsGateway {
       }
 
       entry.publishedOpen = true;
-      await raceWsAbort(
-        this.#relay.publishIn({
-          type: "ws.open",
-          socketId,
-          gatewayId: this.gatewayId,
-          url: parsedUrl.href,
-          headers,
-          sentAt: Date.now(),
-        }),
-        openAbort.signal,
-      );
+      await raceWsAbort(entry.publishOpen(), openAbort.signal);
     } catch (error) {
       if (error instanceof WsOpenAbortedError) {
         // Deadline timer, socket close/error, or gateway shutdown already settled openPromise.
@@ -1146,7 +1147,14 @@ export class EmberWsGateway {
       this.#highestLeaseGen = msg.leaseGen;
     }
 
-    this.#rotateSockets([...this.#sockets.values()].filter((s) => s.leaseGen < msg.leaseGen));
+    const older = [...this.#sockets.values()].filter((s) => s.leaseGen < msg.leaseGen);
+    for (const entry of older) {
+      // Still unanswered: the last Daemon may have stopped before it heard, and this one start listening after.
+      if (!entry.publishedOpen || entry.resolveOpen === null) continue;
+      entry.leaseGen = msg.leaseGen;
+      void entry.publishOpen().catch(() => {});
+    }
+    this.#rotateSockets(older);
   }
 
   /** Closes sockets the Daemon doesn't hold with `1012`, staggered so their tabs don't all reconnect at once. */

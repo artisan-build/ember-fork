@@ -12,7 +12,7 @@ import {
   type NodeDurableObjectState,
   type WorkerModule,
 } from "@ember/node-host";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { createSdkBlobBackend, type VercelBlobBackend } from "../blob/file-store.ts";
 import { EmberHttpGateway } from "../gateway/http-gateway.ts";
 import { EmberWsGateway, LOCAL_PING_PAYLOAD, LOCAL_PONG_PAYLOAD } from "../gateway/ws-gateway.ts";
@@ -1010,6 +1010,8 @@ describe("EmberVercelDaemon behind its gateways", () => {
     return { ws, closed };
   }
 
+  const asksToOpen = (relay: InMemoryRelay) => relay.publishedIn.filter((msg) => msg.type === "ws.open").length;
+
   /** Fails the first message to a gateway that `isIt` picks, as Redis does one it won't take. */
   function refuseOnce(relay: InMemoryRelay, isIt: (msg: RelayOutEnvelope) => boolean): void {
     const publishOut = relay.publishOut.bind(relay);
@@ -1086,5 +1088,36 @@ describe("EmberVercelDaemon behind its gateways", () => {
     expect(await before.closed).toBe(1012);
     await new Promise((resolve) => setTimeout(resolve, 100));
     expect(after.ws.readyState).toBe(WebSocket.OPEN);
+  });
+
+  it("opens a socket asked for after the last Daemon stopped listening and before this one began", async () => {
+    const relay = new InMemoryRelay();
+    const socket = openSocket(await startGateways(relay));
+    await vi.waitFor(() => expect(asksToOpen(relay)).toBe(1));
+
+    const daemon = await startDaemon(relay, intoTheRoom);
+    await socket;
+    expect(daemon.activeSocketCount).toBe(1);
+  });
+
+  it("opens a socket once, though its gateway asks again on hearing that this Daemon has started", async () => {
+    const relay = new InMemoryRelay();
+    const address = await startGateways(relay);
+    let socket: ReturnType<typeof openSocket> | undefined;
+    let opened = 0;
+    const publishControl = relay.publishControl.bind(relay);
+    relay.publishControl = async (msg) => {
+      socket = openSocket(address);
+      await vi.waitFor(() => expect(opened).toBe(1));
+      await publishControl(msg);
+      await vi.waitFor(() => expect(asksToOpen(relay)).toBe(2));
+    };
+    await startDaemon(relay, async (request, env) => {
+      opened++;
+      await vi.waitFor(() => expect(asksToOpen(relay)).toBe(2));
+      return await intoTheRoom(request, env);
+    });
+    await socket;
+    expect(opened).toBe(1);
   });
 });
