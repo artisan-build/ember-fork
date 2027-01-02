@@ -867,6 +867,8 @@ export interface WorkspaceSettings {
   huddles: HangsSettings | null;
   /** Whether AI apps, such as Claude, may connect to Ember, as the AI assistant tab's Outside AI card shows administrators, and false for anyone else. */
   outsideAi: boolean;
+  /** The sites whose links Ember previews in what AI apps send, as kept, whether they may connect or not, for administrators, and none for anyone else. */
+  outsidePreviewSites: string[];
   /**
    * The ID of the Cloudflare account Ember is deployed to, which Set up Ember AI fills in, for
    * administrators once the deploy has given it to the Worker, and null otherwise.
@@ -1832,7 +1834,8 @@ export const MEMBERFUL_SIGN_IN_PROBLEMS = {
   /**
    * Someone here has the Memberful account's email address already, which matches accounts only where a
    * code Ember emailed proved it the member's, and someone other than an administrator proved it theirs
-   * here too, by joining with a link emailed to it or resetting their password with a code emailed to it.
+   * here too, by joining with a link emailed to it or resetting their password with a code emailed to it,
+   * or whoever they are while Memberful is members only.
    * Their password then connects the two as it signs them in (`PasswordSignIn.connectMemberful`), so it's
    * asked for once.
    */
@@ -2204,6 +2207,11 @@ export const SCHEDULED_GONE = "That message isn't scheduled any more.";
  * scheduled, leaving no thread to send it in, so its room's composer lists it, where it can be deleted.
  */
 export const THREAD_DELETED = "Its thread's message has been deleted.";
+/**
+ * Why the room holds a message scheduled before a code emailed to its writer's address made the account
+ * theirs alone: someone else may have written it, so it's sent only once its writer says to.
+ */
+export const SCHEDULED_BEFORE_YOURS = "This was scheduled before you proved your email address. Send it or pick a new time if you wrote it, or delete it.";
 
 /** Whether a message shows in its room's timeline: every message but a reply that was sent only to its thread. */
 export const isInRoom = (message: Pick<Message, "parentId" | "alsoSent">) => message.parentId === undefined || message.alsoSent === true;

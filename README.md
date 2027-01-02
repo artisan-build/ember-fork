@@ -1,20 +1,28 @@
 <p align="center">
-  <img src="docs/screenshots/banner.png" alt="Ember: team chat that's yours, on your own Cloudflare account. Open source, deployed in one click, with no per-seat fees, and every message kept.">
+  <img src="docs/screenshots/banner.png" alt="Ember: team chat that's yours, on your own Cloudflare or Vercel account. Open source, deployed in one click, with no per-seat fees, and every message kept. Beside it, Ember's window in four of its themes.">
 </p>
 
 <p align="center">
-  A real-time chat app that runs entirely on Cloudflare.<br>
+  A real-time chat app you host yourself, on Cloudflare or Vercel.<br>
   Rooms, threads, DMs, hangs, files, search, AI agents, bots and push notifications, deployed in one click.
 </p>
 
 <p align="center">
-  <a href="https://deploy.workers.cloudflare.com/?url=https://github.com/NYLLON-SOFTWARE/ember"><img src="https://deploy.workers.cloudflare.com/button" alt="Deploy to Cloudflare"></a>
+  <a href="https://deploy.workers.cloudflare.com/?url=https://github.com/NYLLON-SOFTWARE/ember"><img src="https://deploy.workers.cloudflare.com/button" alt="Deploy to Cloudflare" height="39"></a>
+  &nbsp;
+  <a href="https://vercel.com/new/clone?repository-url=https%3A%2F%2Fgithub.com%2FNYLLON-SOFTWARE%2Fember&amp;project-name=ember&amp;repository-name=ember&amp;env=EMBER_SETUP_PASSWORD&amp;envDescription=Make%20up%20a%20setup%20password%20nobody%20would%20guess.%20Ember%20asks%20for%20it%20once%20on%20the%20setup%20page%20so%20only%20you%20can%20claim%20the%20workspace.&amp;stores=%5B%7B%22type%22%3A%22blob%22%2C%22access%22%3A%22private%22%7D%2C%7B%22type%22%3A%22integration%22%2C%22integrationSlug%22%3A%22tursocloud%22%2C%22productSlug%22%3A%22database%22%2C%22protocol%22%3A%22storage%22%2C%22allowConnectExistingProduct%22%3Atrue%7D%2C%7B%22type%22%3A%22integration%22%2C%22integrationSlug%22%3A%22upstash%22%2C%22productSlug%22%3A%22upstash-kv%22%2C%22protocol%22%3A%22storage%22%2C%22allowConnectExistingProduct%22%3Atrue%7D%5D"><img src="https://vercel.com/button" alt="Deploy with Vercel" height="39"></a>
+</p>
+
+<p align="center">
+  <sub>Which one? <a href="#cloudflare-and-vercel-side-by-side">Cloudflare and Vercel, side by side</a>.</sub>
 </p>
 
 <p align="center">
   <a href="#everything-your-team-needs">Features</a> ·
+  <a href="#eleven-themes-light-and-dark">Themes</a> ·
   <a href="#ember-and-slack-side-by-side">Ember vs Slack</a> ·
   <a href="#what-it-costs">What it costs</a> ·
+  <a href="#cloudflare-and-vercel-side-by-side">Cloudflare vs Vercel</a> ·
   <a href="#get-started">Get started</a> ·
   <a href="docs/self-hosting.md">Self-hosting guide</a>
 </p>
@@ -29,10 +37,18 @@ charges $7.25 for every person, every month, billed annually.
 messages once they're a year old; Ember keeps every message and file for as long as you do.
 
 **Own your conversations.** Messages live in Durable Objects, and files in an R2 bucket, in your
-Cloudflare account. Nobody else hosts your team's chat, and the code is yours to read, change and run.
+Cloudflare account, or in a database and a file store of your own on Vercel. Nobody else hosts your
+team's chat, and the code is yours to read, change and run.
 
 **Nothing to look after.** No servers, containers or databases to patch. One click puts Ember on
-Cloudflare's network, quiet rooms hibernate, and every push to your copy deploys again.
+Cloudflare's network, where quiet rooms hibernate, or on Vercel's, and every push to your copy deploys
+again.
+
+**New in 0.8.** [Eleven themes](#eleven-themes-light-and-dark), a page for
+[the threads you follow](#keep-up-with-your-threads), cards that say [who's who](#know-whos-who),
+hangs, which were called huddles, [an app for Mac](#on-your-phone-and-on-your-mac) and
+[a server for Node](#run-it-on-your-own-machine). The
+[release notes](https://github.com/NYLLON-SOFTWARE/ember/releases/tag/v0.8.0) have the rest.
 
 ## Everything your team needs
 
@@ -44,15 +60,44 @@ the answer. Mention people, or the whole room with @channel and @here, and every
 an open room, which ask first in a room of six or more, and which administrators can keep to
 themselves or turn off in a room. Link a room with #: anyone who isn't in a private room sees a lock
 and "private room" in place of its name. Quote a message, react with any emoji or a few words of your
-own, and edit or delete what you wrote. You see who's here and who's typing, as it happens. Rest the
-pointer on someone's name or picture, or tap it on a phone, for a Slack-inspired card that says who
-they are and links their website, with buttons to message them or start a hang.
+own, and edit or delete what you wrote. You see who's here and who's typing, as it happens.
 
-![Ember's Launch room under its top bar: the sidebar in sections, a deploy bot's card, reactions, and a thread open beside the room](docs/screenshots/hero.png)
+![Ember's Launch room, its frame a warm gradient: the sidebar in sections, a link's card, reactions, someone typing, and a thread open beside the room](docs/screenshots/hero.png)
 
 <p align="center">
-  <sub>The people and conversations in these screenshots are made up: they're the Fernwood team that <code>pnpm seed</code> creates.</sub>
+  <sub>The people and conversations in these screenshots are made up: they're the Fernwood team that <code>pnpm seed</code> creates, on a busier day, in one after another of Ember's themes.</sub>
 </p>
+
+### Eleven themes, light and dark
+
+Ember, Lagoon, Lilac, Moss, Aurora, Graphite, Deep Sea, Dusk, Neon and Sand color the frame around
+your conversations with a gradient and a little grain, and Basic keeps it plain. Each comes in light
+and in dark, or whichever your system says. An administrator picks the workspace's theme, and everyone
+can pick their own on their profile, which they see wherever they sign in. For anything else, there's
+custom CSS.
+
+![Ember's window in each of its eleven themes, light above a slant and dark below it: Basic, Ember, Lagoon, Lilac, Moss, Aurora, Graphite, Deep Sea, Dusk, Neon and Sand, and last a line of CSS, for your own](docs/screenshots/themes.png)
+
+### Keep up with your threads
+
+**Threads**, in the sidebar, lists the threads you follow, the unread ones first, to read and answer
+right there. You follow a thread once someone replies to your message, you reply in it or you're
+mentioned in it, and every thread in a DM between two people. **Get notified about new replies**
+follows any other, **Turn off notifications for replies** quiets one you follow, and **Mark all read**
+catches you up.
+
+![The Threads page: a thread from Design and one from Leadership, each with its first message, a New line over the replies since, and a box to reply in](docs/screenshots/threads.png)
+
+### Know who's who
+
+Rest the pointer on someone's name, picture or mention, or tap it on a phone, for a Slack-inspired card
+that says who they are and whether they're active, and links their website, with buttons to message
+them or start a hang. A room says who joined it, as they join, and whoever joins has a DM with each
+person already here, which opens with their joining. While Ember AI is on, @ember welcomes them in the
+workspace's first room, mentioning them so everyone there can say hello. Administrators can turn the
+welcome off, and keep the lines that say who joined to private rooms and small ones.
+
+![The general room as Amara Okafor joins: a line that says so, @ember's welcome, hellos from the team, and Amara's card, with Message and Hang on it](docs/screenshots/people.png)
 
 ### Find your way around
 
@@ -63,28 +108,28 @@ mentions you. Unread rooms stand out, each counting the mentions waiting in it, 
 the list to what you haven't read, and a New line marks where you left off. Each room's bell says
 whether you hear about every message, only mentions, or nothing, and **Pause notifications** quiets
 them all for half an hour, a few hours or until tomorrow, with a half-moon on your picture meanwhile.
-Whoever joins has a DM with each person already here, which opens with their joining, and ⌘/, or
-Ctrl+/, lists the keyboard shortcuts.
+⌘/, or Ctrl+/, lists the keyboard shortcuts.
 
 ### Say it clearly
 
 A Slack-inspired composer puts its formatting over what you write and its buttons under it: bold,
 lists, quotes, and code blocks with syntax highlighting, emoji, mentions, and 13 / commands, from
 /hang to /snippet. Drafts wait for you to come back to them, a message can be scheduled for later,
-and an audio or video clip of up to five minutes records right where you type. A link gets its
-preview a moment after you send it, a code block has a button that copies it, a text file reads as a
-snippet in its message, and a message can run to 40,000 characters. Light, dark, or whatever your
-system says.
+and an audio or video clip of up to five minutes records right where you type. A link gets a
+Slack-inspired card a moment after you send it, with the site's icon and name and the page's picture.
+A code block has a button that copies it, a text file reads as a snippet in its message, and a message
+can run to 40,000 characters.
 
-![Ember in dark mode: a chart, a code block, a quote and a CSV read as a snippet in the Engineering room](docs/screenshots/dark.png)
+![The Engineering room in the dark: a chart, a code block with its syntax colored, and a question with a command in it](docs/screenshots/dark.png)
 
 ### Files, pictures and video
 
 Share files of up to 250 MB. Pictures show in the conversation, GIFs play, videos play in a card
 player of Ember's own, and sounds in one that draws their waveform, while everything else is a click
-away. Files go to an R2 bucket in your Cloudflare account, which charges nothing for downloads.
+away. Files go to an R2 bucket in your Cloudflare account, which charges nothing for downloads, or to a
+private Blob store in your Vercel one, and open only for someone signed in who's in the file's room.
 
-![A PDF, two quotes, and a video in Ember's card player, in the Design room](docs/screenshots/files.png)
+![A quote, a PDF, and a video in Ember's card player, in the Design room](docs/screenshots/files.png)
 
 ### Hangs
 
@@ -96,6 +141,8 @@ Standard or Full HD, and steps down on a slow connection. Raise a hand, show a s
 emoji. Each hang has a message in its room, whose thread the hang shows beside the people in it,
 and **Hangs**, in the sidebar, lists the ones going on and the recent ones. Administrators turn
 hangs on with a Realtime SFU app's keys, and can turn them off in a room.
+
+![A hang of five in the Design room: one of them shares their screen, over everyone's tiles, with the hang's thread beside them](docs/screenshots/hang.png)
 
 ### Bots that already speak Slack
 
@@ -119,8 +166,9 @@ it reads the conversation and answers right there, with links, lists, code, pict
 teammate would. It searches the web too, when you let it, listing the pages its answer came from, and
 Claude, GPT and Grok read back through the room and its threads, and search for who said what, but
 only in the conversation they're asked in. Administrators set how long it may think and write, and
-each person picks their own levels on their profile. When someone joins, @ember welcomes them in
-general, mentioning them so everyone can say hello, until an administrator turns that off.
+each person picks their own levels on their profile.
+
+![@ember, asked where the launch stands, answers in the room with a line for the newsletter and a card of what's done and what's left](docs/screenshots/assistant.png)
 
 Administrators can add agents of their own too, each with its instructions, model and rooms, such as
 one that sums up long threads or drafts replies in Support, and people mention or DM them just the
@@ -128,6 +176,8 @@ same. Give an agent apps, other services' [MCP](https://modelcontextprotocol.io)
 the tools you pick for it, once the person who asked allows each call, unless you always allow a tool
 in open rooms. **Available Agents**, in everyone's sidebar, lists the agents they can ask, with what
 each does and the rooms it's in, and administrators can keep an agent for themselves.
+
+![Available Agents: Ember, Recap and Reply Drafter, open at Recap, with what it does, how to ask it and the rooms it's in](docs/screenshots/agents.png)
 
 Or make @ember, or an agent, part of a room's conversation, in the room's settings: it reads every
 message there, and once the room goes quiet, joins in when it can help, without anyone mentioning it,
@@ -152,65 +202,74 @@ Anyone can **Report** a message, or someone's name, picture, bio or website, and
 it in Membership, beside **Delete message**, **Remove** and **Ban**. A ban signs someone out, deletes
 their messages and blocks their IP addresses. **Block** someone, and their messages fold away for you.
 **Blocked words** keeps the words and phrases an administrator lists out of messages, reactions, the
-names of files and rooms, and people's names, usernames, bios and websites. And **Delete my
-account**, on everyone's profile, deletes their account with their messages, files and reactions.
+names of files and rooms, and people's names, usernames, bios and websites. **Delete my account**, on
+everyone's profile, deletes their account with their messages, files and reactions. And whenever your
+password changes, Ember emails you to say so.
 
-### On your phone
+### On your phone, and on your Mac
 
 Add Ember to your home screen on an iPhone or Android phone, or install it on your computer, and turn
-on push notifications for the messages you want to hear about. It's made for phones: a drawer for your
-rooms, tap targets sized for thumbs, nothing hiding under the notch, and messages written without
-signal send once you're back online. To sign in on your phone, scan the QR code on your profile.
+on push notifications for the messages you want to hear about, which Ember offers as it first opens
+there. It's made for phones: a drawer for your rooms, tap targets sized for thumbs, nothing hiding
+under the notch, and a message's actions a press and hold away. A room's notifications close once
+you've read it, and messages written without signal send once you're back online. To sign in on your
+phone, scan the QR code on your profile.
 
-![Ember on three phones: the room drawer with search atop it, the Launch room, and a photo in dark mode](docs/screenshots/phones.png)
+![Ember on four phones: the drawer of conversations with search atop it, a message's actions, a photo in the dark, and a hang](docs/screenshots/phones.png)
+
+On a Mac, Ember has an app of its own, in beta, for
+[Apple silicon](https://update.nyllon.com/ember/mac/Ember-mac-arm64.dmg) and for
+[Intel](https://update.nyllon.com/ember/mac/Ember-mac-x64.dmg). It keeps each Ember you use in a window
+of its own, sends its notifications and counts what's unread on the Dock. It's signed and notarized,
+and it updates itself.
 
 ### Make it yours
 
-Give Ember your community's name, logo and tagline, pick icons for rooms and the navigation, restyle it
-with custom CSS, and serve it at your own domain, which Ember walks you through setting up. Then choose
-who gets in: anyone with the join link or its QR code, the people you invite by email, anyone with an
-address at your company's domain, the members of your [Memberful](https://memberful.com) site, the
-people of your identity provider, such as Zitadel, Okta or Google, with single sign-on, or everyone,
-with [Cloudflare Turnstile](https://www.cloudflare.com/application-services/products/turnstile/)
-keeping bots out.
+Give Ember your community's name, logo and tagline, pick its theme and icons for rooms and the
+navigation, restyle it with custom CSS, and serve it at your own domain, which Ember walks you through
+setting up. **Email**, in Admin, sets up what Ember sends, such as invitations and codes for forgotten
+passwords, through Resend or Cloudflare Email Service, and sends you a test. Then choose who gets in:
+anyone with the join link or its QR code, the people you invite by email, anyone with an address at
+your company's domain, the members of your [Memberful](https://memberful.com) site, the people of your
+identity provider, such as Zitadel, Okta or Google, with single sign-on, or everyone, with
+[Cloudflare Turnstile](https://www.cloudflare.com/application-services/products/turnstile/) keeping
+bots out.
 
-<p align="center">
-  <img src="docs/screenshots/membership.png" width="640" alt="Who can join, in Membership: Open, Join link with its address, Email domain, Memberful and Single sign-on, each with a switch">
-</p>
+![Who can join, in Membership: Open, Join link with its address, Email domain, Memberful and Single sign-on, each with a switch](docs/screenshots/membership.png)
 
 ## Ember and Slack, side by side
 
 Slack does more, and charges for it per person. Ember does the everyday core of team chat well, and
-it's yours. Slack's plans are as [slack.com/pricing](https://slack.com/pricing) listed them in November
+it's yours. Slack's plans are as [slack.com/pricing](https://slack.com/pricing) listed them in December
 2026.
 
 ### Price and ownership
 
 | | Ember | Slack |
 |---|---|---|
-| **Price** | Free and open source. You pay Cloudflare $0, or $5 a month for the whole account | Free plan, or $7.25 (Pro) or $15 (Business+) per person a month, billed annually |
+| **Price** | Free and open source. You pay Cloudflare $0, or $5 a month for the whole account. On Vercel, a team of 25 pays about $45 a month | Free plan, or $7.25 (Pro) or $15 (Business+) per person a month, billed annually |
 | **Message history** | Everything, for as long as you keep it | Free: the last 90 days, and messages are deleted after a year. Paid plans: everything |
-| **Where it runs** | Your Cloudflare account | Slack's cloud |
+| **Where it runs** | Your Cloudflare or Vercel account, or a machine of your own, on Node | Slack's cloud |
 | **Source code** | MIT license, on GitHub | Closed |
 | **Your own domain** | ✅ such as chat.example.com | — only yourteam.slack.com |
-| **Branding** | Name, logo, tagline, room and navigation icons, and custom CSS | Workspace name and icon |
+| **Branding** | Name, logo, tagline, theme, room and navigation icons, and custom CSS | Workspace name and icon |
 
 ### Everyday chat
 
 | | Ember | Slack |
 |---|---|---|
 | **Rooms, private rooms and DMs** | ✅ | ✅ |
-| **Threads** | ✅ with Also send to the room | ✅ with Also send to the channel |
+| **Threads** | ✅ with Also send to the room, and a page for the ones you follow | ✅ with Also send to the channel, and a page for the ones you follow |
 | **Mentions, quotes, reactions and edits** | ✅ @channel, @here and @everyone as well, #rooms, and react with any emoji or a few words | ✅ plus custom emoji |
 | **Rich text, code blocks and link previews** | ✅ | ✅ |
 | **Drafts, scheduled messages, / commands, and audio and video clips** | ✅ | ✅ |
 | **Hangs (Slack's huddles), by voice, camera and shared screen** | ✅ for up to 50 people | ✅ (Free: two people, for up to 30 minutes) |
 | **Files** | ✅ up to 250 MB each | ✅ up to 1 GB each |
 | **Search** | ✅ every message in your rooms and DMs, with filters for rooms, people, links, files and threads | ✅ (Free: the last 90 days) |
-| **Unread, Activity, sidebar sections, muted rooms, per-room notifications** | ✅ | ✅ |
+| **Unread, Activity, sidebar sections, muted rooms, per-room notifications** | ✅ | ✅ (Free: no sections of your own) |
 | **Phones** | ✅ installable web app with push notifications | ✅ native iPhone and Android apps |
-| **Computers** | ✅ any modern browser, or installed as an app | ✅ native Mac, Windows and Linux apps, or the browser |
-| **Light and dark** | ✅ | ✅ |
+| **Computers** | ✅ any modern browser, installed as an app, or Ember's app for Mac | ✅ native Mac, Windows and Linux apps, or the browser |
+| **Themes** | ✅ eleven, each in light and dark: the workspace's, or each person's own pick | ✅ in light and dark, each person's own pick, or their own colors |
 | **Incoming webhooks** | ✅ Slack-compatible, with attachments and Block Kit | ✅ |
 | **Bots that answer** | ✅ through a webhook per bot | ✅ through Slack apps |
 | **Ways to join** | Join link and QR code, email invitations, email domains, open sign-up with Turnstile, Memberful | Invitations, invite links and approved email domains |
@@ -221,7 +280,7 @@ it's yours. Slack's plans are as [slack.com/pricing](https://slack.com/pricing) 
 | | Ember | Slack |
 |---|---|---|
 | **Apps and workflows** | Apps for AI agents: another service's MCP server, whose tools you pick for each agent | ✅ a directory of over 2,600 apps (Free: 10 of them) and Workflow Builder |
-| **AI** | @ember and agents of your own answer when you mention or DM them, each on the model you choose | ✅ summaries and huddle notes from Pro, and AI search, recaps and translations on Business+ |
+| **AI** | @ember and agents of your own answer when you mention or DM them, or join in a room's conversation, each on the model you choose | ✅ summaries and huddle notes from Pro, and AI search, recaps and translations on Business+ |
 | **Canvases and lists** | — | ✅ |
 | **Channels shared with other companies** | — | ✅ Slack Connect |
 | **Reminders** | — | ✅ |
@@ -235,13 +294,14 @@ want fast, calm, searchable chat that you own outright, Ember is built for you.
 
 ## What it costs
 
-Ember is free. Cloudflare runs it, at its own prices:
+Ember is free. Cloudflare runs it, at its own prices, and Vercel can instead, for more, as
+[the two side by side](#cloudflare-and-vercel-side-by-side) shows:
 
 | | What you pay Cloudflare |
 |---|---|
 | **A small team** | $0 on the [Workers Free](https://developers.cloudflare.com/workers/platform/pricing/) plan. From what we measured each message writes, it carries about 100 people a day sending 30 messages each. |
 | **A growing team** | $5 a month on Workers Paid, for the whole account. It includes 50 million database rows written a month, where Free allows 100,000 a day, and bills any use past its allowances. |
-| **Files** | 10 GB in [R2](https://developers.cloudflare.com/r2/pricing/) free, then $0.015 per GB a month, with nothing to pay for downloads. |
+| **Files** | 10 GB in [R2](https://developers.cloudflare.com/r2/pricing/) free, then $0.0185 per GB a month ($0.015 until March 15, 2027, if you turned R2 on before 2027), with nothing to pay for downloads. |
 | **Email, if you want it** | Free with [Resend](https://resend.com), up to 3,000 emails a month and 100 a day, or 3,000 a month included with Workers Paid through Cloudflare Email Service. |
 | **@ember and agents, if you turn them on** | Claude, GPT or Grok at their makers' prices, from $0.10 for a million tokens read, paid with [AI Gateway's credits](https://developers.cloudflare.com/ai-gateway/features/unified-billing/), or Workers AI's models, free for 10,000 [Neurons](https://developers.cloudflare.com/workers-ai/platform/pricing/) a day. |
 | **Hangs, if you turn them on** | Free for the first 1,000 GB a month that Cloudflare's [Realtime SFU](https://developers.cloudflare.com/realtime/sfu/pricing/) sends, which carries about 2,000 hours of five people talking, or 70 with their cameras on in HD, then $0.05 per GB. |
@@ -251,13 +311,50 @@ The free plan's allowances are daily: once a day's are used up, Ember can't save
 they reset at midnight UTC, so move to Workers Paid before your team outgrows them. Against Slack,
 billed annually:
 
-| | Slack Pro | Slack Business+ | Ember |
-|---|---|---|---|
-| **25 people, for a year** | $2,175 | $4,500 | $0 on Workers Free, or $60 on Workers Paid |
-| **100 people, for a year** | $8,700 | $18,000 | $60 on Workers Paid, plus any use past its allowances |
+| | Slack Pro | Slack Business+ | Ember on Cloudflare | Ember on Vercel |
+|---|---|---|---|---|
+| **25 people, for a year** | $2,175 | $4,500 | $0 on Workers Free, or $60 on Workers Paid | About $540 |
+| **100 people, for a year** | $8,700 | $18,000 | $60 on Workers Paid, plus any use past its allowances | About $840 |
 
-[What it costs](docs/self-hosting.md#what-it-costs), in the self-hosting guide, shows how the estimate
-was made.
+[What it costs](docs/self-hosting.md#what-it-costs), in the self-hosting guide, shows how the estimates
+were made.
+
+## Cloudflare and Vercel, side by side
+
+Ember is the same app on either, from the same code. Cloudflare is what it was built for, and costs
+least. Vercel suits a team whose projects, sign-ins and bills are already there.
+
+### The tech
+
+| | On Cloudflare | On Vercel |
+|---|---|---|
+| **What runs Ember** | [Workers](https://developers.cloudflare.com/workers/) and [Durable Objects](https://developers.cloudflare.com/durable-objects/): each room is an object of its own, which sleeps while the room is quiet | [Functions](https://vercel.com/docs/functions), which hold everyone's connections, and one [Daemon](https://vercel.com/docs/daemons), a container that's always on and runs the same objects on Node |
+| **Messages and search** | Each object's own SQLite database, or one D1 database for everything | One [Turso](https://turso.tech) database, built on SQLite too |
+| **Live updates** | Straight from the room's object to everyone in it | From the Daemon to the Functions, through an [Upstash](https://upstash.com) Redis |
+| **Files** | An R2 bucket | A private [Vercel Blob](https://vercel.com/docs/vercel-blob) store |
+| **Email** | Resend, or Cloudflare Email Service | Resend |
+| **@ember, agents and hangs** | AI Gateway, Workers AI and the Realtime SFU | The same, so they take a Cloudflare account as well |
+| **Previews of pictures** | Made by the sender's browser, or by Cloudflare Images where it can't | Made by the sender's browser. Where it can't, a HEIC, or a picture over 5 MB, is a file to download |
+| **Where it runs** | On Cloudflare's network, each room near whoever opened it first | In one place, Washington, D.C. |
+| **Accounts it takes** | Cloudflare's, on the free plan or a paid one, and GitHub's or GitLab's | Vercel's, on the Pro plan, and GitHub's, GitLab's or Bitbucket's. Turso's and Upstash's come with it |
+| **How proven it is** | What Ember has run on since its first release | New in December 2026, and tested on a real deployment with 20 people talking at once. Vercel's Daemons are in public beta |
+
+### What each costs a month
+
+Estimates, for people who each send 30 messages a working day, at the prices each company listed on
+December 31, 2026:
+
+| | On Cloudflare | On Vercel |
+|---|---|---|
+| **The plan** | $0 on Workers Free, or $5 on Workers Paid | $20 for Pro, with $20 of usage included |
+| **Running Ember** | Included | About $17 for the Daemon, and $18 to $42 for the Functions and their traffic, less the $20 included with Pro |
+| **Messages and search** | Included | $0 on Turso's free plan |
+| **Live updates** | Included | $10 for Upstash's Fixed 250MB plan |
+| **Files** | 10 GB free, then $0.0185 per GB kept, and nothing for downloads | $0.023 per GB kept, and from $0.12 per GB downloaded |
+| **25 people, in all** | **$0**, or $5 on Workers Paid | **About $45** |
+| **100 people, in all** | **$5** | **About $70** |
+
+Email, @ember, hangs and a domain cost the same on both, as [What it costs](#what-it-costs) says.
 
 ## Get started
 
@@ -284,7 +381,8 @@ was made.
    `.github` folder: the build log says how, with a link to GitHub's editor with it filled in for you
    to commit, or create `.github/workflows/update-ember.yml` in your copy with what
    [Ember's](https://github.com/NYLLON-SOFTWARE/ember/blob/main/.github/workflows/update-ember.yml)
-   has.
+   has. GitLab doesn't run it: [Updating](docs/self-hosting.md#updating) has the way to update a copy
+   there.
 5. Trim the API token Cloudflare made for your copy's builds, `<your Worker> build token`, which may edit
    nearly everything in your account, every R2 bucket included, though Ember's builds need little of
    that: in **My Profile**, under **API Tokens**, choose **Edit** on it, not Roll, and remove every
@@ -292,12 +390,39 @@ was made.
    `d1`. [The build's token](docs/self-hosting.md#the-builds-token) says why.
 6. Invite your team with the join link on general's welcome card, or by email.
 
-From then on, every push to your copy deploys again, and each new release of Ember arrives in your copy
-as a pull request that deploys it once you merge it, while Ember's admin settings say it's out, with a
+From then on, every push to your copy deploys again, and each new release of Ember arrives in a copy on
+GitHub as a pull request that deploys it once you merge it, while Ember's admin settings say it's out, with a
 button that opens the workflow on GitHub to run it sooner. A copy can take the next release's betas
 too, only when it asks for them, as [Betas](docs/self-hosting.md#betas) says. The
 [self-hosting guide](docs/self-hosting.md) covers updating, deploying from your own machine, a custom
 domain, email, push notifications, Memberful, single sign-on, AI, apps, hangs and more.
+
+### Deploy to Vercel
+
+1. Have a Vercel team on the [Pro plan](https://vercel.com/pricing). Hobby won't do: Ember's Daemon is
+   always on, which would use up Hobby's allowance in about 17 days of each month, and its connections
+   stay open for longer than Hobby lets a Function run.
+2. Click Vercel's **Deploy** button above, connect your GitHub, GitLab or Bitbucket account, name your
+   copy of Ember, pick the team, and press **Create**.
+3. Add the three stores the form asks for, each a new one, as two Embers can't share: **Blob**, for
+   files; **Turso**, for messages, in US East (Virginia) on its free Starter plan; and **Upstash for
+   Redis**, for live updates, in Washington, D.C. on **Fixed 250MB**, for $10 a month. A chat asks a lot
+   of small things of Redis, and Upstash's Pay As You Go plan charges for every one.
+4. Make up a setup password, type it in, and press **Deploy**. Nothing is deployed until you do.
+5. Open the address Vercel gives your project, `https://<your project>.vercel.app`, type the setup
+   password, and create your community and its administrator. Only that password opens setup, so nobody
+   who finds the address first can take it over. Forgot it? Give `EMBER_SETUP_PASSWORD` a new value in
+   the project's **Settings**, under **Environment Variables**, and redeploy.
+6. Add the Update Ember workflow to your copy, which the button leaves out: the build log says how, with
+   a link to GitHub's editor with it filled in for you to commit. GitLab and Bitbucket don't run it:
+   [Updating](docs/self-hosting.md#updating) has the way to update a copy there.
+7. Invite your team with the join link on general's welcome card, or by email.
+
+From then on, as on Cloudflare, every push to your copy deploys again, and each new release of Ember
+arrives in a copy on GitHub as a pull request that deploys it once you merge it. A deployment cuts everyone
+off for two to four seconds, and nothing they send meanwhile is lost.
+[Deploying to Vercel](docs/self-hosting.md#deploying-to-vercel) has the rest, such as your own domain,
+and what's different there.
 
 ### Try it on your computer
 
@@ -312,6 +437,13 @@ pnpm seed       # in a second terminal: the made-up Fernwood team sets Ember up 
 
 `pnpm seed` prints how to sign in as each of the team. [Development](docs/development.md) says more.
 
+### Run it on your own machine
+
+Ember has a server for Node too, to run it on a machine of your own in place of Cloudflare, with its
+messages in database files and its uploads in a folder.
+[First-run setup on Node](docs/self-hosting.md#first-run-setup-on-node) says how to start it, and what
+to set before anyone else can reach it.
+
 ## Built on Cloudflare
 
 - **Every room is its own [Durable Object](https://developers.cloudflare.com/durable-objects/)**,
@@ -322,12 +454,15 @@ pnpm seed       # in a second terminal: the made-up Fernwood team sets Ember up 
   sessions within a minute. The [security notes](docs/self-hosting.md#security-notes) have the rest.
 - **Tested hard.** The Worker's tests run on both storage backends, and browser tests drive the app on
   a desktop and on seven emulated phones, from a 320px iPhone SE up, and again in Safari's engine.
+- **At home elsewhere.** The same Worker and Durable Objects run on Node, as they are, which is how Ember
+  runs on your own machine, and [on Vercel](apps/vercel/README.md).
 
 ## Learn more
 
-- [Self-hosting guide](docs/self-hosting.md): deploying, updates and betas, what it costs, custom
-  domains, who can join, single sign-on, email, push notifications, files, Ember AI, agents, apps,
-  outside AI, hangs and security.
+- [Self-hosting guide](docs/self-hosting.md): deploying to Cloudflare or Vercel, running it on Node,
+  updates and betas, what it costs, custom domains, who can join, single sign-on, email, push
+  notifications, files, Ember AI, agents, apps, outside AI, hangs and security.
+- [Ember on Vercel](apps/vercel/README.md): what runs it there, and its settings.
 - [Slack-compatible webhooks](docs/slack-webhooks.md): what bots can post, and how it looks.
 - [The models file](docs/models.md): the models every copy of Ember offers, and how to change them.
 - [Releases](https://github.com/NYLLON-SOFTWARE/ember/releases): what each version of Ember

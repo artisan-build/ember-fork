@@ -298,7 +298,12 @@ test("stays on Ember when session cleanup fails, then retries before opening Mem
   await expect.poll(messages).toEqual(["Try Memberful again"]);
   expect(page.url()).toBe(`${fernwood.origin}/`);
   expect(memberful.cookiesSeen).toEqual([]);
-  await start.click({ force: true, noWaitAfter: true });
+  // Chromium ignores a click on the same link until the page hears that the app stopped where the last
+  // one was going, so the link's clicked until the app asks again.
+  await expect(async () => {
+    await start.click({ force: true, noWaitAfter: true });
+    await expect.poll(messages, { timeout: 1_000 }).toHaveLength(2);
+  }).toPass();
   await expect(page.getByRole("heading")).toHaveText("Sign in to Fernwood's Memberful");
   expect(await messages()).toEqual(["Try Memberful again", "Try Memberful again"]);
 });

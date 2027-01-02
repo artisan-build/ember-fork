@@ -7,9 +7,11 @@ costs, and where it keeps messages. The [README](../README.md) has the short ver
 [Development](development.md) covers working on the code.
 
 The button copies this repository to your GitHub or GitLab account and deploys it to your Cloudflare
-account, as [Deploying](#deploying) describes.
+account, as [Deploying](#deploying) describes. The [README](../README.md) has another for Vercel, which
+[Deploying to Vercel](#deploying-to-vercel) describes.
 
 - [Deploying](#deploying)
+  - [Deploying to Vercel](#deploying-to-vercel)
   - [First-run setup on Node](#first-run-setup-on-node)
   - [Updating](#updating)
   - [Betas](#betas)
@@ -31,6 +33,7 @@ account, as [Deploying](#deploying) describes.
   - [Resetting a password](#resetting-a-password)
   - [Security notes](#security-notes)
 - [What it costs](#what-it-costs)
+  - [On Vercel](#on-vercel)
 - [Storage: Durable Object SQLite or D1](#storage-durable-object-sqlite-or-d1)
 
 ## Deploying
@@ -120,6 +123,68 @@ plain HTTP anywhere else, such as `wrangler dev --ip 0.0.0.0` for a phone on you
 `DISABLE_SSL` variable to any value. `/up` answers 200 for uptime checks, as Rails' does, without
 touching storage.
 
+### Deploying to Vercel
+
+The Deploy with Vercel button, on the [README](../README.md), copies this repository's `main` to a new
+private repository on your GitHub, GitLab or Bitbucket account, makes the three stores Ember keeps
+things in, and deploys the copy to your Vercel team, and again after every push to the copy's `main`.
+The README sets [Cloudflare and Vercel side by side](../README.md#cloudflare-and-vercel-side-by-side),
+and [Ember on Vercel](../apps/vercel/README.md) says how it runs there.
+
+It takes Vercel's Pro plan. Ember's Daemon, a container with 1 GB of memory, is always on, which would
+use up the 420 GB-hours a month that Hobby allows in about 17 days, and stop until the next month, and
+a connection to Ember stays open for about 12 minutes before the tab makes another, where Hobby stops a
+Function after 5.
+
+The form asks for:
+
+1. **The copy.** Pick the Git account, name the repository, pick the Vercel team, and press **Create**.
+2. **Its stores**, under Add Products. The form offers the ones your team has as well, but make each a
+   new one: two Embers can't share a database, a Redis or a Blob store.
+   - **Blob**, private, for the files people share and the secrets Ember makes itself.
+   - **Turso**, for messages, search and everything else Ember keeps, in US East (Virginia), beside
+     Ember. Its free Starter plan carries the teams in [What it costs](#on-vercel).
+   - **Upstash for Redis**, which carries what happens between Ember's Functions and its Daemon, in
+     Washington, D.C., on **Fixed 250MB**, $10 a month. Leave Eviction off, as Redis would drop what's
+     still on its way, and Auto Upgrade on. Pay As You Go charges for every command, and even a quiet
+     Ember makes many, as [What it costs](#on-vercel) says.
+3. **`EMBER_SETUP_PASSWORD`**, a setup password you make up, then **Deploy**. The repository and the
+   stores are there by now, but nothing is deployed until you press it.
+
+Then open the project's address, `https://<your project>.vercel.app`, and type the setup password. That's
+the address to give people, too: the longer ones, which Vercel gives each deployment, ask for a Vercel
+sign-in.
+
+The rest of this guide is written for Cloudflare, and holds on Vercel but for this:
+
+- **Settings and secrets** go in the project's **Settings**, under **Environment Variables**, wherever this
+  guide has `wrangler secret put` or `vars`. A deployment keeps the ones it was made with, so redeploy
+  after changing one. As on Cloudflare, Ember makes `SESSION_SECRET` and the key pair for push
+  notifications itself, the first time it starts, and keeps them in the Blob store. One you set in the
+  project takes its place.
+- **Updates** come as [Updating](#updating) says, once the copy has the Update Ember workflow, which the
+  button leaves out with Ember's others. The build log of a deployment without it has the link that opens
+  GitHub's editor with it filled in. Merge an update with **Create a merge commit**, which makes you its
+  author: from a private repository, Vercel deploys the commits of your team's members. Each deployment
+  puts a new Daemon in the last one's place, which cuts everyone off for two to four seconds. Tabs come
+  back by themselves, and nothing sent meanwhile is lost. Vercel deploys a pull request's branch too, as a
+  Preview, which shows only whether the update builds: it has no Daemon, and leaves your Ember alone.
+- **Email** goes through Resend, as Ember sends with Cloudflare Email Service only from a Worker.
+- **Ember AI, hangs and Turnstile** run on Cloudflare wherever Ember does, so they take a Cloudflare
+  account, whose keys an administrator gives Ember in Admin. Setting Ember up doesn't ask about hangs.
+- **Files** go from the browser straight to the Blob store. There's no Cloudflare Images there to make the
+  preview a sender's browser doesn't, so a picture that needs one, such as a HEIC, or a bot's of over
+  5 MiB, shows as a file to download.
+- **Storage** is one database for the whole Ember, as on [`d1`](#storage-durable-object-sqlite-or-d1),
+  whatever `STORAGE_BACKEND` says.
+- **A custom domain** is added in the project's **Settings**, under **Domains**, and then under Domain
+  settings in Ember, whose steps on Vercel say so.
+- **One Daemon runs all of Ember**, in Washington, D.C., where on Cloudflare each room runs by itself. It
+  has been tested on a real deployment with 20 people talking at once, not with hundreds.
+
+To take an Ember down, delete its project, then its three stores under **Storage**, which stay, and bill,
+without it, then the repository.
+
 ### First-run setup on Node
 
 Build the web app with `pnpm --filter @ember/web build` and start the standalone server with
@@ -172,9 +237,9 @@ HOST=127.0.0.1 PUBLIC_ORIGIN=https://chat.example.com TRUST_PROXY=loopback ASSET
 ### Updating
 
 Ember publishes [releases](https://github.com/NYLLON-SOFTWARE/ember/releases), and a copy
-made with Deploy to Cloudflare comes up to each with a pull request from its Update Ember workflow,
-`.github/workflows/update-ember.yml`, once you add it. Cloudflare's copy leaves out Ember's `.github`
-folder, so every deploy without the workflow ends its build log by saying so, and where git tells the
+made with Deploy to Cloudflare, or Deploy with Vercel, comes up to each with a pull request from its
+Update Ember workflow, `.github/workflows/update-ember.yml`, once you add it. Neither button copies
+Ember's workflows, so every deploy without this one says so in its build log, and where git tells the
 build which GitHub repository it's from, with a link that opens GitHub's editor on your copy with
 Ember's workflow filled in: commit it there. Or create the file in your copy, on GitHub with **Add
 file**, then **Create new file**, with what
@@ -197,11 +262,11 @@ request names that full commit so it can be reviewed independently of the tag. M
 the update, as every push to `main` does, and that's all: each room's and the
 workspace's tables bring themselves up to date the first time they open. A page left open goes on
 running the Ember it loaded, so within a minute of the deploy while it's shown, or as it's shown
-again, it says **Ember has been updated**, with **Reload** to load the update. Closing the pull request
-instead turns that release down until the next, whose pull request brings its changes too. Workers
-Builds builds each pull request's branch as a Preview, and the pull request shows whether it built;
-that's all a Preview is for, since `wrangler.jsonc` gives Previews none of Ember's bindings and no
-address.
+again, it says **Ember has been updated**, with **Reload** to load the update, which signing in on
+such a page does by itself. Closing the pull request instead turns that release down until the next,
+whose pull request brings its changes too. Workers Builds builds each pull request's branch as a
+Preview, and the pull request shows whether it built; that's all a Preview is for, since
+`wrangler.jsonc` gives Previews none of Ember's bindings and no address.
 
 Ember tells its administrators too: while a newer release is out, Admin on the rail has a dot, and
 General, in Community settings, names the release, with its notes and how to update. For a copy the
@@ -235,8 +300,8 @@ release's pull request brings the reverted one's changes again, with its own. To
 the workflow in the Actions tab.
 
 `apps/worker/scripts/update-ember.ts` makes the update, wherever git 2.40 or newer runs. For a copy on
-GitLab, which doesn't run GitHub's workflows, or to update by hand, run it in a clone of your copy, and
-it leaves the update on a branch for you to push and merge:
+GitLab or Bitbucket, which don't run GitHub's workflows, or to update by hand, run it in a clone of your
+copy, and it leaves the update on a branch for you to push and merge:
 
 ```sh
 node apps/worker/scripts/update-ember.ts    # makes update-ember/<the release>
@@ -552,7 +617,17 @@ password. Anyone else here with the address is asked for their password first, a
 which connects it: an administrator, whom an address alone never connects, and someone whose address
 nothing proved, such as one who joined with the join link, where anyone can type a colleague's
 address. Only a member with an active membership is connected this way, and never to an account
-connected to another member of the site already.
+connected to another member of the site already. Whoever is connected without a username, as people
+who joined with a password are until they pick one, gets one made from their name.
+
+While Memberful is members only, below, the code is how everyone signs in, so it's enough for those two
+too, and nobody is asked for a password. An administrator, whose password a code emailed to the same
+address resets anyway, is connected as they are, and keeps their password. An account whose address
+nothing proved becomes the address's owner's alone, since someone else may have typed it: its password,
+its sessions on other devices, and the apps connected as it all end, and its rooms and messages stay.
+A message scheduled before then isn't sent when it's due, but waits in its room for the owner to send,
+move or delete. Someone who signs in on Memberful's page instead is sent back for a code, not a
+password.
 
 Members only, under Memberful, keeps Ember to the site's members: the sign-in page offers Sign in
 with Memberful in place of its form, asking for a code itself while Ember emails them, Open, the join
@@ -808,8 +883,9 @@ so the provider's limits apply, such as Resend's 100 a day for free.
 
 ### Push notifications
 
-Push notifications need a VAPID key pair, which the first deploy makes. `pnpm vapid:keys` prints a
-new one as the Worker's two settings, for `.dev.vars` or to replace a deployment's:
+Push notifications need a VAPID key pair, which the first deploy makes, and on Vercel Ember itself, the
+first time it starts. `pnpm vapid:keys` prints a new one as the Worker's two settings, for `.dev.vars` or
+to replace a deployment's:
 
 ```sh
 pnpm vapid:keys
@@ -820,6 +896,10 @@ pnpm exec wrangler secret put VAPID_PRIVATE_KEY
 Without them push is off, and `/api/health` tells an administrator why. Keep the pair once people
 use it: browsers subscribe with its public key, so a new pair leaves everyone to turn notifications
 on again. A pair from Campfire's `VAPID_PUBLIC_KEY` and `VAPID_PRIVATE_KEY` works as it is.
+
+Each person turns notifications on in each of their browsers, with the bell in a room's header. While
+push is on, Ember also offers them once, as it first opens as an installed app, where the bell is
+easily missed. Not now leaves them to the bell.
 
 A new message is pushed from its room's Durable Object as the room tells the Workspace of it, to the
 subscriptions of the members who aren't viewing the room and want to hear of it: each person keeps
@@ -1494,6 +1574,15 @@ with nothing.
   it as sent by an app. It mentions nobody and goes to no bot, so it calls neither @ember, an agent
   nor a bot's webhook, even in a direct message with one, and one person's apps send at most 20
   messages a minute between them. An app that asks for nothing by name only reads.
+- **Its links show plain, unless they're to a site administrators list** under **Link previews** on the
+  Outside AI card. The first link to one gets a preview below the message, as a link someone pastes
+  does. No site is listed until an administrator lists one, and up to 100 can be. Ember opens a link to
+  preview it, and an app can be misled by what it reads, so one it was led to write could carry private
+  messages to whoever runs that address, with nobody clicking it: list only sites you'd trust with
+  them. A site is one host, with or without `www.`. Its other subdomains are listed by themselves, since
+  on a host such as `github.io` each is someone else's. A listed site's page that redirects is followed
+  only to sites that are listed too. Posts on X are read from `fxtwitter.com`, as they are for a link
+  someone pastes, so that's the site to list for them.
 - **Their direct messages and private rooms are theirs to let it into.** The page that asks has a
   box for them, left clear unless they tick it, as Slack's scopes keep direct messages and private
   channels apart from channels. Ticked, the app lists, reads, searches and, if it may send, sends in
@@ -1931,7 +2020,7 @@ What a self-hoster should know, beyond keeping the setup password and link to th
 - A file and its preview open only for someone signed in who's in the file's room, as Slack's do:
   anyone else is sent to sign in, or finds nothing there, and a link taken elsewhere opens for nobody
   else. A browser keeps a copy for up to an hour, for its own session alone, so someone taken out of a
-  room can still see a file their browser kept until then. Addresses from before this release, of the
+  room can still see a file their browser kept until then. Addresses from before Ember 0.8, of the
   form `/files/<key>/<signature>/<name>`, open nothing. A bot, which has no session, is given its rooms'
   files at addresses of their own, with the messages its webhook is sent and those the bot API
   answers, each with a key that opens that file alone, for as long as the bot's key, or its webhook's
@@ -2016,6 +2105,8 @@ What a self-hoster should know, beyond keeping the setup password and link to th
 - While [Outside AI](#outside-ai) is on, an AI app someone connects sees the open rooms they're in,
   and their direct messages and private rooms only if they tick those, and writes as them if they
   let it send, until they disconnect it on their profile, and whoever runs that app can read it too.
+  Ember opens the links it sends, to preview them, only at the sites an administrator lists, as one it
+  was misled into writing could carry what it read there.
   The page that asks them names the site their browser goes back to, since anyone can register an app
   under any name.
 - `/api/health` tells strangers only whether Ember is up; administrators and whoever sends the
@@ -2027,7 +2118,7 @@ as [SECURITY.md](../SECURITY.md) says.
 ## What it costs
 
 Ember is free, under the MIT license. What it runs on is Cloudflare's, at Cloudflare's prices, as its
-pages had them in October 2026:
+pages had them in October 2026, or else [Vercel's](#on-vercel):
 
 - **Workers Free** costs nothing, and Ember is built to fit it: its Durable Objects keep their data in
   SQLite, it needs no cron triggers, queues or KV, and it hashes passwords and fetches link previews in
@@ -2042,9 +2133,10 @@ pages had them in October 2026:
 - **Workers Paid** costs $5 a month for the whole Cloudflare account, not per person. Its allowances
   are monthly and far larger, such as 50 million rows written a month, and use past them is billed at
   Cloudflare's rates.
-- **Files** go to R2, which stores 10 GB a month free, then charges $0.015 per GB a month, and never
-  charges for downloads. Cloudflare Images makes the previews of 5,000 pictures a month free, where
-  uploaders' browsers sent none, and on its Paid plan charges $0.50 per 1,000 after that, as
+- **Files** go to R2, which stores 10 GB a month free, then charges $0.0185 per GB a month, as its page
+  had it in December 2026, or $0.015 until March 15, 2027 on an account that turned R2 on before 2027,
+  and never charges for downloads. Cloudflare Images makes the previews of 5,000 pictures a month free,
+  where uploaders' browsers sent none, and on its Paid plan charges $0.50 per 1,000 after that, as
   [Files](#files) says.
 - **Email**, if Ember sends it: Resend's free plan sends 3,000 emails a month, at most 100 a day, and
   Cloudflare Email Service includes 3,000 a month on Workers Paid, as [Sending email](#sending-email)
@@ -2095,6 +2187,47 @@ Cloudflare's pages have the details: [Workers pricing](https://developers.cloudf
 [Workers AI pricing](https://developers.cloudflare.com/workers-ai/platform/pricing/),
 [AI Gateway's Unified Billing](https://developers.cloudflare.com/ai-gateway/features/unified-billing/) and
 [Realtime SFU pricing](https://developers.cloudflare.com/realtime/sfu/pricing/).
+
+### On Vercel
+
+There, Ember runs on what Vercel, Turso and Upstash charge for, at the prices their pages had on December
+31, 2026. For people who each send 30 messages a working day, the README's estimate is about $45 a month
+for 25 of them and $70 for 100, made up of:
+
+- **Vercel Pro**, $20 a month for the team, with one person who deploys. Another costs $20, but whoever only
+  chats, or only looks at the project, costs nothing. It comes with $20 of usage a month, which pays for as
+  much of what follows as is Vercel's.
+- **The Daemon**, about $17. It's on all month, so its 1 GB of memory is $15.50, at $0.0212 per GB for each
+  hour, and its CPU $1 or $2, at $0.128 for each hour it works.
+- **Functions**, about $18 for 25 people and $42 for 100, with their traffic. They hold the two connections
+  that every open tab keeps, and Vercel charges for an instance's memory for as long as any of its
+  connections is open: $0.0106 per GB for each hour, and an instance has 2 GB, so $15.50 a month for one
+  that's open around the clock, as somebody's tab usually is, and $5 for one that's open eleven hours each
+  working day. On a real deployment, the 40 connections of 20 people with a tab each settled on one
+  instance, and the 125 of three tabs each were on up to four, so the estimate counts one around the clock
+  for 25 people, and three more in working hours for 100. The rest is their CPU, their requests, what they
+  send, and the files people open.
+- **Upstash**, $10 on its Fixed 250MB plan, whatever Ember asks of it. On Pay As You Go, at $0.20 for
+  100,000 commands, it would be about $16 for 25 people and $180 for 100. As counted in December 2026, a
+  message takes about 33 commands for each person who has its room open, 4 for each other person online and
+  25 besides. Opening Ember takes 530 in a new browser and 230 after that, and an Ember with a single tab
+  open 18 a minute, so the 500,000 a month of Upstash's free plan last that one tab under three weeks and a
+  team of 25 a day or two, after which Upstash refuses the rest, and Ember stops.
+- **Turso**, $0 on its free plan, which keeps 5 GB and allows 10 million rows written and 500 million read
+  a month, then refuses more until the next month. A message writes about 20 rows, and the Daemon about
+  520,000 a month to say it's the one running, so 100 people write about 3 million, by our estimate. Its
+  Developer plan, $5.99 a month, allows more.
+- **Files**, $0.023 per GB kept a month. Each download passes through a Function, which costs $0.06 per GB on
+  its way in and $0.06 on its way out, and another $0.20 unless your team turns on Flat Rate CDN, under
+  Billing in its settings, which covers the first 1 TB a month and comes with Pro.
+
+Email through Resend, Ember AI and hangs cost what they do on Cloudflare, in the list above. The prices are
+from [Vercel's Pro plan](https://vercel.com/docs/plans/pro-plan),
+[Daemons](https://vercel.com/docs/daemons), which are in public beta,
+[Functions](https://vercel.com/docs/functions/usage-and-pricing),
+[Blob](https://vercel.com/docs/vercel-blob/usage-and-pricing) and
+[Flat Rate CDN](https://vercel.com/docs/pricing/flat-rate-cdn) pages, and [Turso's](https://turso.tech/pricing)
+and [Upstash's](https://upstash.com/pricing/redis) own.
 
 ## Storage: Durable Object SQLite or D1
 

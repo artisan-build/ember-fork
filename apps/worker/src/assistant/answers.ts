@@ -8,7 +8,7 @@ import { MARKDOWN_LIMITS, markdownHtml } from "../bots/markdown";
 import { anchor, escapeText, linkHref } from "../bots/mrkdwn";
 import { payloadOf, slackMessage } from "../bots/slack";
 import { keptCards } from "../cards";
-import { isOnHost } from "../unfurl";
+import { isOnHost, isOnSite } from "../unfurl";
 import { CARD_FENCES, endsMidLine, isCardsBlock } from "./card-fences";
 import { MAX_SOURCES, type Question, type RefusalReason, type Source, type Turn } from "./gateway";
 
@@ -338,11 +338,14 @@ function webPartsOf(text: string, fetchable: Fetchable): { images: CardImage[]; 
 }
 
 /**
- * The first web link in Markdown `text` a person wrote that may have a preview, as the composer would
- * preview it: any but those on Ember's own `ownHosts`, which the composer asks for none of.
+ * The first web link in Markdown `text`, which an AI app wrote, that may have a preview: one whose page is
+ * at a site of `sites`, which administrators listed, and not on Ember's own `ownHosts`, as the composer
+ * asks for none.
+ * What the app read may have been written to mislead it, so an address it made up could carry that to a
+ * host of anyone's choosing, as one in an answer could (`fetchableIn`).
  */
-export function firstLinkToPreview(text: string, ownHosts: readonly string[]): string | null {
-  return webPartsOf(text, { picture: () => false, preview: (url) => !isOnHost(url, ownHosts) }).previewed;
+export function firstLinkToPreview(text: string, sites: readonly string[], ownHosts: readonly string[]): string | null {
+  return webPartsOf(text, { picture: () => false, preview: (url) => isOnSite(url, sites) && !isOnHost(url, ownHosts) }).previewed;
 }
 
 /** Where a Markdown link or picture to `href` goes, as `markdownHtml` reads it, when that's a web address. */

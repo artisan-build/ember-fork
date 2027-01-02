@@ -12,6 +12,8 @@ and how it's tested. The [self-hosting guide](self-hosting.md) covers deploying 
 | `apps/web` | `@ember/web` | React + Vite + Tailwind CSS v4 + shadcn/ui. The workspace UI. |
 | `apps/worker` | `@ember/worker` | The Worker (`/api/*`, `/up`, the app's pages with Campfire's headers and error pages, the web app manifest, static assets) and the `ChatRoom`, `Workspace`, `SearchIndex`, `PasswordHasher`, `Unfurler`, `AppConnector` and `OutsideAi` Durable Objects. |
 | `apps/desktop` | `ember-desktop` | The desktop app for Mac, Windows and Linux: Electron around each Ember site's own web app. It installs, builds and is tested on its own, outside the workspace, so installing Ember never downloads Electron ([`apps/desktop/README.md`](../apps/desktop/README.md)). |
+| `apps/node-host` | `@ember/node-host` | Runs the Worker and its Durable Objects on Node, as they are: the server for [hosting Ember on Node](self-hosting.md#first-run-setup-on-node), and what `apps/vercel` runs them in. `pnpm test` leaves out its end-to-end tests, which run from its folder with `pnpm exec vitest run --config test/e2e/vitest.e2e.config.ts`. |
+| `apps/vercel` | `@ember/vercel` | Ember on Vercel: the Functions that take its requests and WebSockets, and the one container they pass them on to, which runs the Worker ([`apps/vercel/README.md`](../apps/vercel/README.md)). |
 | `packages/protocol` | `@ember/protocol` | WebSocket frame types and validation shared by both, and the addresses of the app's pages. |
 | `packages/richtext` | `@ember/richtext` | Message bodies as Campfire's Action Text reads them: sanitizing, plain text, mentions and emoji-only bodies, golden-tested against a corpus of Campfire's Rails outputs. |
 
@@ -94,7 +96,9 @@ Slack calls it, runs `/hang`.
 from `e2e/projects/` and its specs under `e2e/tests/<suite>/`. The fixtures have Playwright send a
 test's request again, once, should its connection be reset: `wrangler dev` closes a connection that
 has been idle for five seconds, and a request sent at that moment, on one Playwright kept open, is
-lost before the server reads it.
+lost before the server reads it. `wrangler dev` also waits for the disk as it writes, holding every
+other request meanwhile, so CI keeps `e2e/.wrangler` in memory: a disk busy for a few seconds would
+otherwise hold a page for longer than its test waits.
 
 ```sh
 pnpm --filter @ember/e2e exec playwright install chromium   # once

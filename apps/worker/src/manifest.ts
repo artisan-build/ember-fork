@@ -5,10 +5,10 @@ import { ACCOUNT_NAME, workspace } from "./workspace";
 // app/views/pwa/manifest.json.erb.
 
 /**
- * What the manifest says the app is: the README's own description, since Campfire's "A chat app from the
- * makers of Basecamp and HEY." isn't this project.
+ * What the manifest says the app is, wherever it runs: the README's own description, since Campfire's "A chat
+ * app from the makers of Basecamp and HEY." isn't this project.
  */
-const DESCRIPTION = "A real-time chat app that runs entirely on Cloudflare.";
+const DESCRIPTION = "A real-time chat app you host yourself.";
 
 /**
  * The manifest for a workspace named `name` whose logo is at `logo`. Its icons are the logo's variants,
