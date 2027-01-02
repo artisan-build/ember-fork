@@ -328,10 +328,13 @@ describe("Direct-to-storage uploads", () => {
 
     const put = await part(1);
     expect([put.method, put.url, put.headers, await put.body!.text()]).toEqual(["PUT", "https://storage.test/files/k1", { "x-token": "abc" }, "hello!"]);
+    const readHeader = vi.spyOn(put, "getResponseHeader");
     put.sent(3);
     put.answer(200);
 
     expect(await uploading).toEqual(message);
+    // Asking a storage that doesn't share its ETag for it would log an error with every upload.
+    expect(readHeader).not.toHaveBeenCalled();
     expect(progress).toEqual([50, 100]);
     expect(fetch).toHaveBeenCalledWith("https://storage.test/previews/k1", { method: "PUT", headers: { "x-preview": "1" }, body: thumbnail });
     expect(fetch).toHaveBeenLastCalledWith(uploadCompletePath("r1", "k1"), {

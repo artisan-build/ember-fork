@@ -95,8 +95,8 @@ export async function botAvatarVariantOf(file: File): Promise<BotAvatarVariant> 
 }
 
 /**
- * Whether RGBA `data` is a dark monochrome mark on a transparent background (such as a black GitHub,
- * Vercel or Linear mark PNG), which disappears in dark mode unless inverted: at least 1% clearly
+ * Whether RGBA `data` is a dark monochrome mark on a transparent background (such as a black GitHub
+ * or Linear mark PNG), which disappears in dark mode unless inverted: at least 1% clearly
  * transparent pixels, at least 1% visible pixels, at least 95% of visible pixels dark and neutral
  * (low relative luminance and low chroma), and mean visible luminance at most 0.35.
  */

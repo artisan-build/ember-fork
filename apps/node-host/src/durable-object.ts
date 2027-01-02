@@ -83,11 +83,13 @@ interface DoIdEntry {
 }
 
 interface DoStorageHooks {
+  readonly isWaitingOnStateStore: () => boolean;
   readonly hasAlarm: () => boolean;
   readonly claimAlarm: (requireDue: boolean) => number | null;
-  readonly completeClaimedAlarm: (generation: number) => void;
+  readonly completeClaimedAlarm: (generation: number) => void | Promise<void>;
   readonly rearmDueAlarmIfUnarmed: (useMinFloor?: boolean) => void;
   readonly armRestoredAlarm: () => void;
+  readonly drainStateStore: () => Promise<void>;
   readonly dispose: () => void;
 }
 
@@ -760,6 +762,8 @@ export class NodeDurableObjectStorageImpl implements NodeDurableObjectStorage {
   #alarmScheduledAtNow = 0;
   #sqlStorage: NodeSyncSqlStorage | null | undefined = undefined;
   #unconfiguredSql: NodeSqlStorage | null = null;
+  #stateStoreTail: Promise<void> | null = null;
+  #readerTail: Promise<void> | null = null;
   #disposed = false;
 
   constructor(options: StorageInternalOptions) {
@@ -785,13 +789,74 @@ export class NodeDurableObjectStorageImpl implements NodeDurableObjectStorage {
     }
 
     doStorageHooks.set(this, {
+      isWaitingOnStateStore: () => this.#stateStoreTail !== null || this.#readerTail !== null,
       hasAlarm: () => this.#hasAlarm(),
       claimAlarm: (requireDue) => this.#claimAlarm(requireDue),
       completeClaimedAlarm: (generation) => this.#completeClaimedAlarm(generation),
       rearmDueAlarmIfUnarmed: (useMinFloor) => this.#rearmDueAlarmIfUnarmed(useMinFloor),
       armRestoredAlarm: () => this.#armRestoredAlarm(),
+      drainStateStore: () => this.#waitForStateStore(),
       dispose: () => this.#dispose(),
     });
+  }
+
+  async #waitForStateStore(): Promise<void> {
+    while (this.#stateStoreTail !== null) {
+      await this.#stateStoreTail;
+    }
+  }
+
+  /**
+   * Waits to read until the writes under way are done and whatever awaited them has carried on. Reads
+   * that wait go on one at a time, each after what the one before it led to, so that two calls already
+   * inside the object can't both read what one of them is about to write. With no write under way, a
+   * read goes on at once even if others wait: behind them, it would let them read before its own call,
+   * which may have read already, has written.
+   */
+  async #waitToRead(): Promise<void> {
+    const previous = this.#readerTail;
+    let letNextRead!: () => void;
+    const reader = new Promise<void>((resolve) => {
+      letNextRead = resolve;
+    });
+    this.#readerTail = reader;
+    await previous;
+    while (this.#stateStoreTail !== null) {
+      await this.#stateStoreTail;
+      await yieldMicrotasks();
+    }
+    nativeClock.setImmediate(() => {
+      if (this.#readerTail === reader) {
+        this.#readerTail = null;
+        this.#onOperation();
+      }
+      letNextRead();
+    });
+  }
+
+  async #withStateStoreLock<T>(work: () => T | Promise<T>): Promise<T> {
+    if (this.#stateStore === undefined) {
+      return await work();
+    }
+    const previous = this.#stateStoreTail;
+    let release!: () => void;
+    const next = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    this.#stateStoreTail = next;
+    if (previous !== null) {
+      await previous;
+    }
+    try {
+      return await work();
+    } finally {
+      if (this.#stateStoreTail === next) {
+        this.#stateStoreTail = null;
+        // Keeps the input gate closed until whatever awaited these writes has carried on.
+        this.#onOperation();
+      }
+      release();
+    }
   }
 
   get<T = unknown>(key: string, options?: DurableObjectStorageOptions): Promise<T | undefined>;
@@ -801,6 +866,9 @@ export class NodeDurableObjectStorageImpl implements NodeDurableObjectStorage {
     _options?: DurableObjectStorageOptions,
   ): Promise<T | undefined | Map<string, T>> {
     this.#onOperation();
+    if (this.#stateStoreTail !== null) {
+      await this.#waitToRead();
+    }
     if (typeof keyOrKeys === "string") {
       if (!this.#kv.has(keyOrKeys)) {
         return undefined;
@@ -843,14 +911,22 @@ export class NodeDurableObjectStorageImpl implements NodeDurableObjectStorage {
     this.#onOperation();
     if (typeof keyOrEntries === "string") {
       const cloned = structuredClone(valueOrOptions);
-      if (this.#stateStore !== undefined && !this.#disposed) {
-        const encoded = serializeDoKvValue(cloned);
-        this.#stateStore.putEntries(this.#namespaceName, this.#idHex, this.#idName, [
-          [keyOrEntries, encoded],
-        ]);
-      }
-      this.#kv.set(keyOrEntries, cloned);
-      this.#onMutate();
+      await this.#withStateStoreLock(async () => {
+        if (this.#disposed) {
+          throw new Error("Durable Object storage was disposed before write completed.");
+        }
+        if (this.#stateStore !== undefined) {
+          const encoded = serializeDoKvValue(cloned);
+          await this.#stateStore.putEntries(this.#namespaceName, this.#idHex, this.#idName, [
+            [keyOrEntries, encoded],
+          ]);
+          if (this.#disposed) {
+            throw new Error("Durable Object storage was disposed before write completed.");
+          }
+        }
+        this.#kv.set(keyOrEntries, cloned);
+        this.#onMutate();
+      });
       return;
     }
 
@@ -859,19 +935,33 @@ export class NodeDurableObjectStorageImpl implements NodeDurableObjectStorage {
       for (const [key, value] of Object.entries(keyOrEntries)) {
         pairs.push([key, structuredClone(value)]);
       }
-      if (pairs.length > 0 && this.#stateStore !== undefined && !this.#disposed) {
-        const encodedPairs: Array<readonly [string, Uint8Array]> = pairs.map(([key, value]) => [
-          key,
-          serializeDoKvValue(value),
-        ]);
-        this.#stateStore.putEntries(this.#namespaceName, this.#idHex, this.#idName, encodedPairs);
+      if (pairs.length === 0) {
+        return;
       }
-      for (const [key, value] of pairs) {
-        this.#kv.set(key, value);
-      }
-      if (pairs.length > 0) {
+      await this.#withStateStoreLock(async () => {
+        if (this.#disposed) {
+          throw new Error("Durable Object storage was disposed before write completed.");
+        }
+        if (this.#stateStore !== undefined) {
+          const encodedPairs: Array<readonly [string, Uint8Array]> = pairs.map(([key, value]) => [
+            key,
+            serializeDoKvValue(value),
+          ]);
+          await this.#stateStore.putEntries(
+            this.#namespaceName,
+            this.#idHex,
+            this.#idName,
+            encodedPairs,
+          );
+          if (this.#disposed) {
+            throw new Error("Durable Object storage was disposed before write completed.");
+          }
+        }
+        for (const [key, value] of pairs) {
+          this.#kv.set(key, value);
+        }
         this.#onMutate();
-      }
+      });
       return;
     }
 
@@ -886,11 +976,19 @@ export class NodeDurableObjectStorageImpl implements NodeDurableObjectStorage {
   ): Promise<boolean | number> {
     this.#onOperation();
     if (typeof keyOrKeys === "string") {
-      const existed = this.#kv.has(keyOrKeys);
-      if (existed && this.#stateStore !== undefined && !this.#disposed) {
-        this.#stateStore.deleteKeys(this.#namespaceName, this.#idHex, [keyOrKeys]);
-      }
-      return this.#kv.delete(keyOrKeys);
+      return await this.#withStateStoreLock(async () => {
+        if (this.#disposed) {
+          throw new Error("Durable Object storage was disposed before write completed.");
+        }
+        const existed = this.#kv.has(keyOrKeys);
+        if (existed && this.#stateStore !== undefined) {
+          await this.#stateStore.deleteKeys(this.#namespaceName, this.#idHex, [keyOrKeys]);
+          if (this.#disposed) {
+            throw new Error("Durable Object storage was disposed before write completed.");
+          }
+        }
+        return this.#kv.delete(keyOrKeys);
+      });
     }
 
     if (Array.isArray(keyOrKeys)) {
@@ -899,21 +997,29 @@ export class NodeDurableObjectStorageImpl implements NodeDurableObjectStorage {
           throw new TypeError("storage.delete() keys must be strings.");
         }
       }
-      const seen = new Set<string>();
-      const keysToDelete: string[] = [];
-      for (const key of keyOrKeys) {
-        if (!seen.has(key) && this.#kv.has(key)) {
-          seen.add(key);
-          keysToDelete.push(key);
+      return await this.#withStateStoreLock(async () => {
+        if (this.#disposed) {
+          throw new Error("Durable Object storage was disposed before write completed.");
         }
-      }
-      if (keysToDelete.length > 0 && this.#stateStore !== undefined && !this.#disposed) {
-        this.#stateStore.deleteKeys(this.#namespaceName, this.#idHex, keysToDelete);
-      }
-      for (const key of keysToDelete) {
-        this.#kv.delete(key);
-      }
-      return keysToDelete.length;
+        const seen = new Set<string>();
+        const keysToDelete: string[] = [];
+        for (const key of keyOrKeys) {
+          if (!seen.has(key) && this.#kv.has(key)) {
+            seen.add(key);
+            keysToDelete.push(key);
+          }
+        }
+        if (keysToDelete.length > 0 && this.#stateStore !== undefined) {
+          await this.#stateStore.deleteKeys(this.#namespaceName, this.#idHex, keysToDelete);
+          if (this.#disposed) {
+            throw new Error("Durable Object storage was disposed before write completed.");
+          }
+        }
+        for (const key of keysToDelete) {
+          this.#kv.delete(key);
+        }
+        return keysToDelete.length;
+      });
     }
 
     throw new TypeError("storage.delete() expects a string key or an array of string keys.");
@@ -949,6 +1055,10 @@ export class NodeDurableObjectStorageImpl implements NodeDurableObjectStorage {
     }
     if (limit !== undefined && (typeof limit !== "number" || !Number.isInteger(limit) || limit < 0)) {
       throw new RangeError("storage.list() 'limit' must be a non-negative integer.");
+    }
+
+    if (this.#stateStoreTail !== null) {
+      await this.#waitToRead();
     }
 
     // Apply all bounds in ascending UTF-8 bytewise space before reverse/limit.
@@ -988,30 +1098,41 @@ export class NodeDurableObjectStorageImpl implements NodeDurableObjectStorage {
 
   async deleteAll(_options?: DurableObjectStorageOptions): Promise<void> {
     this.#onOperation();
-    if (this.#stateStore !== undefined && !this.#disposed) {
-      this.#stateStore.deleteObject(this.#namespaceName, this.#idHex);
-    }
-    this.#alarmGeneration += 1;
-    this.#kv.clear();
-    this.#clearAlarmInternal();
-
-    // Open SQL storage the object hasn't touched yet too: a database on disk keeps an earlier
-    // run's rows.
-    const sqlStorage = this.#getOptionalSqlStorage();
-    if (sqlStorage !== null) {
-      if (typeof sqlStorage.reset === "function") {
-        sqlStorage.reset();
-      } else {
-        sqlStorage.close?.();
-        this.#sqlStorage = undefined;
+    await this.#withStateStoreLock(async () => {
+      if (this.#disposed) {
+        throw new Error("Durable Object storage was disposed before write completed.");
       }
-    }
+      if (this.#stateStore !== undefined) {
+        await this.#stateStore.deleteObject(this.#namespaceName, this.#idHex);
+        if (this.#disposed) {
+          throw new Error("Durable Object storage was disposed before write completed.");
+        }
+      }
+      this.#alarmGeneration += 1;
+      this.#kv.clear();
+      this.#clearAlarmInternal();
 
-    this.#onDeleteAll();
+      // Open SQL storage the object hasn't touched yet too: a database on disk keeps an earlier
+      // run's rows.
+      const sqlStorage = this.#getOptionalSqlStorage();
+      if (sqlStorage !== null) {
+        if (typeof sqlStorage.reset === "function") {
+          sqlStorage.reset();
+        } else {
+          sqlStorage.close?.();
+          this.#sqlStorage = undefined;
+        }
+      }
+
+      this.#onDeleteAll();
+    });
   }
 
   async getAlarm(_options?: DurableObjectStorageOptions): Promise<number | null> {
     this.#onOperation();
+    if (this.#stateStoreTail !== null) {
+      await this.#waitToRead();
+    }
     return this.#alarmTime;
   }
 
@@ -1042,29 +1163,46 @@ export class NodeDurableObjectStorageImpl implements NodeDurableObjectStorage {
       );
     }
 
-    if (this.#stateStore !== undefined && !this.#disposed) {
-      this.#stateStore.setAlarm(this.#namespaceName, this.#idHex, this.#idName, targetMs);
-    }
-    this.#alarmGeneration += 1;
-    this.#cancelAlarmTimer();
-    this.#alarmTime = targetMs;
-    this.#onMutate();
+    await this.#withStateStoreLock(async () => {
+      if (this.#disposed) {
+        throw new Error("Durable Object storage was disposed before write completed.");
+      }
+      if (this.#stateStore !== undefined) {
+        await this.#stateStore.setAlarm(this.#namespaceName, this.#idHex, this.#idName, targetMs);
+        if (this.#disposed) {
+          throw new Error("Durable Object storage was disposed before write completed.");
+        }
+      }
+      this.#alarmGeneration += 1;
+      this.#cancelAlarmTimer();
+      this.#alarmTime = targetMs;
+      this.#onMutate();
 
-    if (!this.#disposed) {
       this.#scheduleAlarmTimer(Math.max(MIN_ALARM_DELAY_MS, targetMs - alarmClockNow()));
-    }
+    });
   }
 
   async deleteAlarm(_options?: DurableObjectStorageOptions): Promise<void> {
     this.#onOperation();
-    if (this.#stateStore !== undefined && !this.#disposed) {
-      this.#stateStore.setAlarm(this.#namespaceName, this.#idHex, this.#idName, null);
-    }
-    this.#alarmGeneration += 1;
-    this.#clearAlarmInternal();
+    await this.#withStateStoreLock(async () => {
+      if (this.#disposed) {
+        throw new Error("Durable Object storage was disposed before write completed.");
+      }
+      if (this.#stateStore !== undefined) {
+        await this.#stateStore.setAlarm(this.#namespaceName, this.#idHex, this.#idName, null);
+        if (this.#disposed) {
+          throw new Error("Durable Object storage was disposed before write completed.");
+        }
+      }
+      this.#alarmGeneration += 1;
+      this.#clearAlarmInternal();
+    });
   }
 
   async sync(): Promise<void> {
+    if (this.#stateStoreTail !== null) {
+      await this.#waitForStateStore();
+    }
     return undefined;
   }
 
@@ -1117,14 +1255,16 @@ export class NodeDurableObjectStorageImpl implements NodeDurableObjectStorage {
     return this.#alarmGeneration;
   }
 
-  #completeClaimedAlarm(claimedGeneration: number): void {
-    if (
-      !this.#disposed &&
-      this.#stateStore !== undefined &&
-      this.#alarmGeneration === claimedGeneration
-    ) {
-      this.#stateStore.setAlarm(this.#namespaceName, this.#idHex, this.#idName, null);
-    }
+  async #completeClaimedAlarm(claimedGeneration: number): Promise<void> {
+    await this.#withStateStoreLock(async () => {
+      if (
+        !this.#disposed &&
+        this.#stateStore !== undefined &&
+        this.#alarmGeneration === claimedGeneration
+      ) {
+        await this.#stateStore.setAlarm(this.#namespaceName, this.#idHex, this.#idName, null);
+      }
+    });
   }
 
   #rearmDueAlarmIfUnarmed(useMinFloor = false): void {
@@ -1538,14 +1678,19 @@ export class NodeDurableObjectStateImpl implements NodeDurableObjectState {
     if (held !== undefined && held.active && held.gen === this.#gateGen) {
       return false;
     }
-    return (this.#gatePending > 0 || this.#storageGateHeld) && !this.#disposed;
+    return (this.#gatePending > 0 || this.#isStorageInUse()) && !this.#disposed;
+  }
+
+  #isStorageInUse(): boolean {
+    return this.#storageGateHeld || getStorageHooks(this.#storage).isWaitingOnStateStore();
   }
 
   /**
    * Cloudflare's input gate keeps other calls out of an object while it awaits storage, so a
    * read-modify-write across `await storage.get()` and `storage.put()` can't interleave with
-   * another call. Storage here answers at once, so an operation closes the gate until the
-   * JavaScript it lets continue has run: the event loop's next turn.
+   * another call. An operation closes the gate until the JavaScript it lets continue has run: the
+   * event loop's next turn, since storage here answers at once. A state store that takes longer to
+   * write keeps the gate closed until it's done, which closes it for another turn.
    */
   #holdGateForStorage(): void {
     if (this.#storageGateHeld || this.#disposed) {
@@ -1558,8 +1703,10 @@ export class NodeDurableObjectStateImpl implements NodeDurableObjectState {
     });
   }
 
+  /** Waits for the gate to open, or for a reset, which turns away whoever was waiting at it. */
   async #waitForInputGate(): Promise<void> {
-    while (this.#isInputGateBlocked()) {
+    const gen = this.#gateGen;
+    while (this.#gateGen === gen && this.#isInputGateBlocked()) {
       await new Promise<void>((resolve) => {
         this.#gateWaiters.push(resolve);
       });
@@ -1577,7 +1724,7 @@ export class NodeDurableObjectStateImpl implements NodeDurableObjectState {
         release();
       }
     }
-    this.#releaseGateWaiters();
+    this.#wakeGateWaiters();
   }
 
   #closeSocketsWithoutWake(code: number, reason: string): void {
@@ -1650,15 +1797,15 @@ export class NodeDurableObjectStateImpl implements NodeDurableObjectState {
   }
 
   #releaseGateWaiters(): void {
-    if (
-      ((this.#gatePending !== 0 || this.#storageGateHeld) && !this.#disposed) ||
-      this.#gateWaiters.length === 0
-    ) {
+    if ((this.#gatePending !== 0 || this.#isStorageInUse()) && !this.#disposed) {
       return;
     }
-    const waiters = this.#gateWaiters.splice(0);
-    for (const resolve of waiters) {
-      resolve();
+    this.#wakeGateWaiters();
+  }
+
+  #wakeGateWaiters(): void {
+    for (const wake of this.#gateWaiters.splice(0)) {
+      wake();
     }
   }
 
@@ -1847,6 +1994,8 @@ interface NamespaceState {
   stateStore: DurableObjectStateStore | undefined;
   wrapExecution: NamespaceExecutionWrapper | undefined;
   disposed: boolean;
+  resetInFlight: Promise<void> | null;
+  disposePromise: Promise<void> | null;
 }
 
 type ConstructionOutcome =
@@ -2139,6 +2288,10 @@ class DurableObjectRecord {
     this.#stateHooks.dispose();
   }
 
+  drainStateStore(): Promise<void> {
+    return this.#storageHooks.drainStateStore();
+  }
+
   async #runAlarmInternal(requireDue: boolean): Promise<boolean> {
     const entry = await this.enterInstance<{
       readonly token: symbol;
@@ -2183,7 +2336,7 @@ class DurableObjectRecord {
     try {
       await raw;
       if (!this.disposed && !this.namespace.disposed && this.#activeAlarmToken === token) {
-        this.#storageHooks.completeClaimedAlarm(claimedGeneration);
+        await this.#storageHooks.completeClaimedAlarm(claimedGeneration);
       }
     } finally {
       if (this.#activeAlarmToken === token) {
@@ -2276,6 +2429,11 @@ function getNamespaceState(namespace: NodeDurableObjectNamespace<object, unknown
   return state;
 }
 
+/** Waits for the reset under way. Another can start before the caller goes on, so callers look again. */
+async function waitForNamespaceReset(state: NamespaceState): Promise<void> {
+  await state.resetInFlight?.catch(() => {});
+}
+
 function getOrCreateRecord(
   state: NamespaceState,
   hex: string,
@@ -2283,6 +2441,9 @@ function getOrCreateRecord(
 ): DurableObjectRecord {
   if (state.disposed) {
     throw new Error(`Durable Object namespace "${state.name}" has been disposed.`);
+  }
+  if (state.resetInFlight !== null) {
+    throw new Error(`Durable Object namespace "${state.name}" is resetting.`);
   }
   let record = state.records.get(hex);
   if (!record) {
@@ -2322,6 +2483,9 @@ function createStub<TInstance extends object>(
   ): Promise<Response> => {
     const request =
       isRequestInstance(input) && init === undefined ? input : new Request(input, init);
+    while (namespace.resetInFlight !== null) {
+      await waitForNamespaceReset(namespace);
+    }
     const record = getOrCreateRecord(namespace, hex, name);
     const entry = await record.enterInstance((rawInstance) => {
       const instance = rawInstance as NodeDurableObjectInstance;
@@ -2378,6 +2542,9 @@ function createStub<TInstance extends object>(
       if (wrapper === undefined) {
         wrapper = async (...args: unknown[]): Promise<unknown> => {
           const clonedArgs = args.map((arg) => cloneRpcValue(arg));
+          while (namespace.resetInFlight !== null) {
+            await waitForNamespaceReset(namespace);
+          }
           const record = getOrCreateRecord(namespace, hex, name);
           const entry = await record.enterInstance((instance) => {
             const fn = (instance as Record<string, unknown>)[prop];
@@ -2463,6 +2630,8 @@ export class NodeDurableObjectNamespace<
       stateStore: undefined,
       wrapExecution: undefined,
       disposed: false,
+      resetInFlight: null,
+      disposePromise: null,
     });
   }
 
@@ -2511,6 +2680,9 @@ export class NodeDurableObjectNamespace<
 
   async listIds(): Promise<NodeDurableObjectId[]> {
     const state = getNamespaceState(this);
+    while (state.resetInFlight !== null) {
+      await waitForNamespaceReset(state);
+    }
     const ids: NodeDurableObjectId[] = [];
     for (const record of state.records.values()) {
       if (record.listed && !record.disposed) {
@@ -2523,6 +2695,9 @@ export class NodeDurableObjectNamespace<
   async evictAll(options?: DurableObjectEvictionOptions): Promise<void> {
     const mode = parseEvictionMode(options);
     const state = getNamespaceState(this);
+    while (state.resetInFlight !== null) {
+      await waitForNamespaceReset(state);
+    }
     for (const record of state.records.values()) {
       record.evict(mode);
     }
@@ -2530,30 +2705,56 @@ export class NodeDurableObjectNamespace<
 
   async resetAll(): Promise<void> {
     const state = getNamespaceState(this);
-    const records = [...state.records.values()];
-    state.records.clear();
-    for (const record of records) {
-      record.dispose();
+    const previous = state.resetInFlight;
+    const current = (async () => {
+      if (previous !== null) {
+        await previous.catch(() => {});
+      }
+      const records = [...state.records.values()];
+      state.records.clear();
+      for (const record of records) {
+        record.dispose();
+      }
+      await Promise.allSettled(records.map((record) => record.drainStateStore()));
+      await state.stateStore?.clearNamespace(state.name);
+      state.waitUntilTracker.reset();
+    })();
+
+    state.resetInFlight = current;
+    try {
+      await current;
+    } finally {
+      if (state.resetInFlight === current) {
+        state.resetInFlight = null;
+      }
     }
-    state.stateStore?.clearNamespace(state.name);
-    state.waitUntilTracker.reset();
   }
 
-  async disposeAll(): Promise<void> {
+  disposeAll(): Promise<void> {
     const state = getNamespaceState(this);
+    if (state.disposePromise !== null) {
+      return state.disposePromise;
+    }
     state.disposed = true;
     state.waitUntilTracker.setSuppressErrors(true);
-    const records = [...state.records.values()];
-    state.records.clear();
-    for (const record of records) {
-      record.dispose();
-    }
-    state.waitUntilTracker.reset();
+    state.disposePromise = (async () => {
+      if (state.resetInFlight !== null) {
+        await state.resetInFlight.catch(() => {});
+      }
+      const records = [...state.records.values()];
+      state.records.clear();
+      for (const record of records) {
+        record.dispose();
+      }
+      await Promise.allSettled(records.map((record) => record.drainStateStore()));
+      state.waitUntilTracker.reset();
+    })();
+    return state.disposePromise;
   }
 
-  async drainWaitUntil(): Promise<void> {
+  async drainWaitUntil(options?: { timeoutMs?: number }): Promise<void> {
     const state = getNamespaceState(this);
-    await state.waitUntilTracker.drain();
+    await state.waitUntilTracker.drain(options);
   }
 }
 
@@ -2576,6 +2777,9 @@ export async function runInDurableObject(
   const { namespace, hex, name } = resolveStub(stub, "runInDurableObject");
   if (typeof callback !== "function") {
     throw new TypeError("Failed to execute 'runInDurableObject': parameter 2 must be a function.");
+  }
+  while (namespace.resetInFlight !== null) {
+    await waitForNamespaceReset(namespace);
   }
   const record = getOrCreateRecord(namespace, hex, name);
   const entry = await record.enterInstance((instance) => callback(instance as never, record.state));
